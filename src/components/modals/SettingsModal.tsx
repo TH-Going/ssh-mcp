@@ -436,7 +436,7 @@ export const SettingsModal: React.FC<Props> = ({
                         fontWeight: 500,
                       }}
                     >
-                      v{updateStatus?.currentVersion || "1.0.0"}
+                      v{updateStatus?.currentVersion || "1.1.0"}
                     </span>
                   </div>
                   <div

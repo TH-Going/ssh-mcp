@@ -1,6 +1,6 @@
 # 服务器控制台 (`ssh-mcp`) · 跨平台 Rust 桌面版
 
-基于 **Rust + Tauri v2** 构建的受控 Linux 服务器运维控制台与本地 MCP 服务端（支持 **Windows 10/11 x64** 与 **macOS Apple Silicon / Intel**，默认版本 `1.0.0`）。
+基于 **Rust + Tauri v2** 构建的受控 Linux 服务器运维控制台与本地 MCP 服务端（支持 **Windows 10/11 x64** 与 **macOS Apple Silicon / Intel**，当前版本 `1.1.0`）。
 
 ## 核心特性
 
