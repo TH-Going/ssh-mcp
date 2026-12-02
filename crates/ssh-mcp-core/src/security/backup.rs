@@ -120,10 +120,14 @@ impl BackupService {
                             passphrase,
                         }
                     } else {
-                        let private_key = std::fs::read_to_string(trimmed).map_err(|e| {
+                        let resolved = crate::platform::expand_tilde_path(trimmed);
+                        let private_key = std::fs::read_to_string(&resolved).map_err(|e| {
                             CoreError::Io(std::io::Error::new(
                                 e.kind(),
-                                format!("导出备份时无法读取本机密钥文件 ({trimmed}): {e}"),
+                                format!(
+                                    "导出备份时无法读取本机密钥文件 ({}): {e}",
+                                    resolved.display()
+                                ),
                             ))
                         })?;
                         SshAuthentication::ManagedKey {

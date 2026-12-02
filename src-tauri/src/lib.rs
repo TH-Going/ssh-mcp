@@ -15,7 +15,9 @@ use ssh_mcp_core::platform::autostart::sync_autostart_path_if_enabled;
 use ssh_mcp_core::platform::default_data_dir;
 use ssh_mcp_core::CoreRuntime;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use commands::AppState;
@@ -180,8 +182,8 @@ fn decide_from_toast(app: &AppHandle, approval_id: &str, decision: ApprovalDecis
         expected_request_digest: current.request_digest,
         reason: Some(
             match decision {
-                ApprovalDecision::Approve => "通过 Windows 系统弹窗直接确认批准",
-                ApprovalDecision::Reject => "通过 Windows 系统弹窗直接拒绝",
+                ApprovalDecision::Approve => "通过系统通知弹窗直接确认批准",
+                ApprovalDecision::Reject => "通过系统通知弹窗直接拒绝",
             }
             .to_string(),
         ),
@@ -192,13 +194,90 @@ fn decide_from_toast(app: &AppHandle, approval_id: &str, decision: ApprovalDecis
     }
 }
 
+fn quit_gracefully(app: &AppHandle) {
+    EXITING.store(true, Ordering::SeqCst);
+    if let Some(state) = app.try_state::<AppState>() {
+        let rt = Arc::clone(&state.runtime);
+        tauri::async_runtime::block_on(async move {
+            rt.shutdown().await;
+        });
+    }
+    app.exit(0);
+}
+
 fn resolve_stdio_exe_path() -> PathBuf {
+    #[cfg(windows)]
+    let bin_name = "ssh-mcp-stdio.exe";
+    #[cfg(not(windows))]
+    let bin_name = "ssh-mcp-stdio";
+
     if let Ok(curr) = std::env::current_exe() {
         if let Some(parent) = curr.parent() {
-            return parent.join("ssh-mcp-stdio.exe");
+            return parent.join(bin_name);
         }
     }
-    PathBuf::from("ssh-mcp-stdio.exe")
+    PathBuf::from(bin_name)
+}
+
+#[cfg(target_os = "macos")]
+fn setup_macos_app_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::Submenu;
+
+    let app_name = app
+        .config()
+        .product_name
+        .clone()
+        .unwrap_or_else(|| "服务器控制台".to_string());
+
+    let about_item = PredefinedMenuItem::about(app, Some(&format!("关于 {app_name}")), None)?;
+    let hide_item = PredefinedMenuItem::hide(app, Some("隐藏服务器控制台"))?;
+    let hide_others_item = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
+    let show_all_item = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
+    let quit_item = MenuItem::with_id(app, "app-quit", "彻底退出", true, Some("CmdOrCtrl+Q"))?;
+
+    let app_submenu = Submenu::with_items(
+        app,
+        app_name,
+        true,
+        &[
+            &about_item,
+            &PredefinedMenuItem::separator(app)?,
+            &hide_item,
+            &hide_others_item,
+            &show_all_item,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("撤销"))?,
+            &PredefinedMenuItem::redo(app, Some("重做"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("剪切"))?,
+            &PredefinedMenuItem::copy(app, Some("复制"))?,
+            &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+            &PredefinedMenuItem::select_all(app, Some("全选"))?,
+        ],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+            &PredefinedMenuItem::close_window(app, Some("隐藏窗口"))?,
+        ],
+    )?;
+
+    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
+    app.set_menu(menu)?;
+    Ok(())
 }
 
 pub fn run() {
@@ -211,7 +290,7 @@ pub fn run() {
 
     let start_hidden = std::env::args().any(|a| a == "--minimized" || a == "--toast-activated");
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let is_background_activation =
                 args.iter().any(|a| a == "--toast-activated" || a == "--minimized");
@@ -239,9 +318,16 @@ pub fn run() {
             let stdio_path = resolve_stdio_exe_path();
 
             let toast_app_handle = handle.clone();
-            win_toast::initialize(&data_dir, move |event| {
+            win_toast::initialize(&handle, &data_dir, move |event| {
                 handle_toast_action_event(&toast_app_handle, event);
             });
+
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(err) = setup_macos_app_menu(app) {
+                    tracing::warn!("Failed to install macOS application menu: {err}");
+                }
+            }
 
             let bridge_sink: Arc<dyn CoreEventSink> = bridge.clone();
             let runtime = tauri::async_runtime::block_on(async move {
@@ -264,24 +350,18 @@ pub fn run() {
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .tooltip("服务器控制台 · 运行中")
                 .menu(&menu)
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" | "pending" => {
                         show_and_focus_main(app);
                     }
-                    "quit" => {
-                        EXITING.store(true, Ordering::SeqCst);
-                        if let Some(state) = app.try_state::<AppState>() {
-                            let rt = Arc::clone(&state.runtime);
-                            tauri::async_runtime::block_on(async move {
-                                rt.shutdown().await;
-                            });
-                        }
-                        app.exit(0);
+                    "quit" | "app-quit" => {
+                        quit_gracefully(app);
                     }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
+                    #[cfg(not(target_os = "macos"))]
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -289,6 +369,10 @@ pub fn run() {
                     } = event
                     {
                         show_and_focus_main(tray.app_handle());
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = (tray, event);
                     }
                 });
 
@@ -309,6 +393,11 @@ pub fn run() {
             let updater = UpdaterManager::new(handle.clone(), Arc::clone(&runtime));
             app.manage(AppState { runtime, updater });
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id.as_ref() == "app-quit" {
+                quit_gracefully(app);
+            }
         })
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -358,11 +447,27 @@ pub fn run() {
             commands::terminal_input,
             commands::terminal_resize,
             commands::terminal_close,
-            commands::skills_sync_now,
             commands::updater_get_status,
             commands::updater_check_now,
             commands::updater_install_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Server Safe Console");
+        .build(tauri::generate_context!())
+        .expect("error while building Server Safe Console");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            if !has_visible_windows {
+                show_and_focus_main(app_handle);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (app_handle, event);
+        }
+    });
 }

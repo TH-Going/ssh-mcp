@@ -238,15 +238,6 @@ export interface TerminalSessionInfo {
   serverName: string;
 }
 
-export interface SkillsSyncReport {
-  skillCount: number;
-  syncedTargets: string[];
-  filesWritten: number;
-  appVersion: string;
-  bundleHash: string;
-  updated: boolean;
-}
-
 export type UpdatePhase =
   | "idle"
   | "checking"

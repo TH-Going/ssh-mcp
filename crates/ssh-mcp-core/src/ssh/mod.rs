@@ -467,14 +467,18 @@ impl SshService {
             SshAuthentication::LocalKeyPath { path, passphrase } => {
                 let trimmed = path.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ssh-agent") {
-                    authenticate_via_windows_agent(&mut handle, &server.username).await
+                    authenticate_via_system_agent(&mut handle, &server.username).await
                 } else {
+                    let resolved = crate::platform::expand_tilde_path(trimmed);
                     let key = load_secret_key(
-                        trimmed,
+                        &resolved,
                         passphrase.as_deref().filter(|s| !s.is_empty()),
                     )
                     .map_err(|e| {
-                        CoreError::Ssh(format!("读取本机密钥 ({trimmed}) 失败: {e}"))
+                        CoreError::Ssh(format!(
+                            "读取本机密钥 ({}) 失败: {e}",
+                            resolved.display()
+                        ))
                     })?;
                     let rsa_hash = handle
                         .best_supported_rsa_hash()
@@ -812,7 +816,7 @@ struct RawExecOutput {
     stderr: String,
 }
 
-async fn authenticate_via_windows_agent(
+async fn authenticate_via_system_agent(
     handle: &mut client::Handle<SshClientHandler>,
     username: &str,
 ) -> Result<bool, String> {
@@ -829,10 +833,10 @@ async fn authenticate_via_windows_agent(
         let identities = agent
             .request_identities()
             .await
-            .map_err(|e| format!("读取 Windows OpenSSH Agent 密钥列表失败: {e}"))?;
+            .map_err(|e| format!("读取 OpenSSH Agent 密钥列表失败: {e}"))?;
 
         if identities.is_empty() {
-            return Err("Windows OpenSSH Agent 中没有已加载的密钥，请先运行 ssh-add".to_string());
+            return Err("OpenSSH Agent 中没有已加载的密钥，请先运行 ssh-add".to_string());
         }
 
         let rsa_hash = handle
@@ -860,10 +864,52 @@ async fn authenticate_via_windows_agent(
         }
         Ok(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let mut agent = AgentClient::connect_env().await.map_err(|e| {
+            format!(
+                "无法连接系统 OpenSSH Agent（请确认 SSH_AUTH_SOCK 已就绪且已运行 ssh-add）: {e}"
+            )
+        })?;
+
+        let identities = agent
+            .request_identities()
+            .await
+            .map_err(|e| format!("读取 OpenSSH Agent 密钥列表失败: {e}"))?;
+
+        if identities.is_empty() {
+            return Err("OpenSSH Agent 中没有已加载的密钥，请先运行 ssh-add".to_string());
+        }
+
+        let rsa_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+
+        for ident in identities {
+            let pubkey = ident.public_key().into_owned();
+            let hash_alg = if pubkey.algorithm().is_rsa() {
+                rsa_hash
+            } else {
+                None
+            };
+            if let Ok(res) = handle
+                .authenticate_publickey_with(username, pubkey, hash_alg, &mut agent)
+                .await
+            {
+                if res.success() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (handle, username);
-        Err("仅支持 Windows 10/11 OpenSSH Agent".to_string())
+        Err("当前系统暂不支持 OpenSSH Agent".to_string())
     }
 }
 

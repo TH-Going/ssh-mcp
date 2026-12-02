@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::SecretPayload;
+use crate::platform::acl::restrict_private_file;
 use crate::platform::dpapi::{dpapi_protect, dpapi_unprotect};
 
 const VAULT_VERSION: u8 = 1;
@@ -18,7 +19,8 @@ pub struct SecretVault {
 }
 
 impl SecretVault {
-    /// Loads `%LOCALAPPDATA%\sshMcp\master-key.bin` via Windows DPAPI, or generates a new 32-byte key.
+    /// Loads `<data_dir>/master-key.bin` via OS secret storage (Windows DPAPI / macOS Keychain),
+    /// or generates and persists a new 32-byte master key.
     pub fn load_or_create(data_dir: &Path) -> CoreResult<Self> {
         let key_path = data_dir.join(MASTER_KEY_FILE);
         if key_path.exists() {
@@ -36,6 +38,7 @@ impl SecretVault {
         rand::thread_rng().fill_bytes(&mut *key);
         let protected = dpapi_protect(&*key)?;
         std::fs::write(&key_path, protected)?;
+        restrict_private_file(&key_path);
         Ok(Self { master_key: key })
     }
 

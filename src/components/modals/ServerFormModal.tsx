@@ -17,7 +17,7 @@ import type {
   Server,
   SshAuthentication,
 } from "../../types/models";
-import { api } from "../../api/client";
+import { api, isMacOS } from "../../api/client";
 
 interface Props {
   open: boolean;
@@ -338,12 +338,14 @@ export const ServerFormModal: React.FC<Props> = ({
               options={[
                 {
                   value: "managed_key",
-                  label: "托管私钥（Windows DPAPI 加密保存）",
+                  label: isMacOS
+                    ? "托管私钥（macOS 钥匙串加密保存）"
+                    : "托管私钥（Windows DPAPI 加密保存）",
                 },
                 { value: "password", label: "密码" },
                 {
                   value: "local_key_path",
-                  label: "本机密钥路径 / Windows OpenSSH Agent",
+                  label: "本机密钥路径 / OpenSSH Agent",
                 },
               ]}
             />
@@ -431,7 +433,11 @@ export const ServerFormModal: React.FC<Props> = ({
                 </div>
                 <Input
                   className="mono"
-                  placeholder="C:\Users\Administrator\.ssh\id_ed25519 或留空使用 ssh-agent"
+                  placeholder={
+                    isMacOS
+                      ? "~/.ssh/id_ed25519 或留空使用 ssh-agent"
+                      : "C:\\Users\\Administrator\\.ssh\\id_ed25519 或留空使用 ssh-agent"
+                  }
                   value={localKeyPath}
                   onChange={(e) => setLocalKeyPath(e.target.value)}
                 />

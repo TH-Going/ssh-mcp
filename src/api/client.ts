@@ -1,4 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+
+export const isMacOS =
+  typeof navigator !== "undefined" && /Mac|Macintosh/i.test(navigator.userAgent);
 import dayjs from "dayjs";
 import type {
   AppSettings,
@@ -15,7 +18,6 @@ import type {
   ServerCreateRequest,
   ServerPatchRequest,
   SettingsUpdateRequest,
-  SkillsSyncReport,
   TerminalSessionInfo,
   UpdateStatusSnapshot,
 } from "../types/models";
@@ -119,8 +121,6 @@ export const api = {
 
   terminalClose: (sessionId: string) =>
     invoke<void>("terminal_close", { sessionId }),
-
-  skillsSyncNow: () => invoke<SkillsSyncReport>("skills_sync_now"),
 
   updaterGetStatus: () => invoke<UpdateStatusSnapshot>("updater_get_status"),
 

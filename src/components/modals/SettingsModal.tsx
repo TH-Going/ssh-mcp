@@ -12,7 +12,6 @@ import {
   CloudSyncOutlined,
   CopyOutlined,
   DownloadOutlined,
-  RightOutlined,
   SyncOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
@@ -29,7 +28,7 @@ import type {
   SettingsUpdateRequest,
   UpdateStatusSnapshot,
 } from "../../types/models";
-import { api, formatBytes, formatRelativeTime } from "../../api/client";
+import { api, formatBytes, formatRelativeTime, isMacOS } from "../../api/client";
 
 interface Props {
   open: boolean;
@@ -48,8 +47,6 @@ export const SettingsModal: React.FC<Props> = ({
   onUpdateSettings,
   onBackupImported,
 }) => {
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [syncingSkills, setSyncingSkills] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot | null>(
     null,
   );
@@ -97,7 +94,11 @@ export const SettingsModal: React.FC<Props> = ({
 
   const buildAiBootstrapPrompt = (s: AppSettings) => {
     const exeMatch = /^"([^"]+)"/.exec(s.mcpStdioCommand);
-    const stdioExe = exeMatch ? exeMatch[1] : "ssh-mcp-stdio.exe";
+    const stdioExe = exeMatch
+      ? exeMatch[1]
+      : isMacOS
+        ? "ssh-mcp-stdio"
+        : "ssh-mcp-stdio.exe";
     return [
       `请帮我接入本机服务器控制台 MCP 服务（名称设为 ssh-mcp）并自动安装配套 Skills：`,
       `1. 执行命令自动安装配套的 7 个受控运维 Skills：`,
@@ -106,22 +107,6 @@ export const SettingsModal: React.FC<Props> = ({
       `   - Stdio 命令：${s.mcpStdioCommand}`,
       `   - 或 Streamable HTTP：${s.mcpHttpEndpoint}`,
     ].join("\n");
-  };
-
-  const handleSyncSkillsNow = async () => {
-    setSyncingSkills(true);
-    try {
-      const res = await api.skillsSyncNow();
-      message.success(
-        res.updated
-          ? `已更新 ${res.filesWritten} 个文件（共 ${res.skillCount} 个 Skills）至 ${res.syncedTargets.length} 个本机 AI 目录`
-          : `本机 ${res.syncedTargets.length} 个 AI 目录中的 ${res.skillCount} 个 Skills 均已是最新（v${res.appVersion}）`,
-      );
-    } catch (e) {
-      message.error(String(e));
-    } finally {
-      setSyncingSkills(false);
-    }
   };
 
   const handleCheckUpdateNow = async () => {
@@ -322,64 +307,27 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
             </div>
 
-            <div className="srow" style={{ display: "block" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <div className="sname">连接命令（自动热更新配套 Skills）</div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <Button
-                    size="small"
-                    icon={<SyncOutlined spin={syncingSkills} />}
-                    onClick={handleSyncSkillsNow}
-                  >
-                    立即同步本机 Skills
-                  </Button>
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<CopyOutlined />}
-                    onClick={() =>
-                      copyLine(
-                        buildAiBootstrapPrompt(settings),
-                        "AI 一键接入与安装 Skills 指令",
-                      )
-                    }
-                  >
-                    复制给 AI 自动配置
-                  </Button>
+            <div className="srow">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="sname">AI 自动配置</div>
+                <div className="sdesc">
+                  复制后发给 AI 即可自动接入 MCP 服务与配套 Skills，后续启动与升级自动保持同步
                 </div>
               </div>
-              <div className="sdesc" style={{ marginTop: 3 }}>
-                控制台启动、版本升级及 AI 连接时，会自动检测并将内置最新的 7 个 ssh-mcp Skills 热更新至本机 AI 目录（并通知会话刷新）
-              </div>
-              <div className="cmdline">
-                <code>{settings.mcpStdioCommand}</code>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<CopyOutlined />}
-                  onClick={() =>
-                    copyLine(settings.mcpStdioCommand, "Stdio 连接命令")
-                  }
-                />
-              </div>
-              <div className="cmdline" style={{ marginTop: 6 }}>
-                <code>Streamable HTTP: {settings.mcpHttpEndpoint}</code>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<CopyOutlined />}
-                  onClick={() =>
-                    copyLine(settings.mcpHttpEndpoint, "HTTP MCP 地址")
-                  }
-                />
-              </div>
+              <Button
+                size="small"
+                type="primary"
+                icon={<CopyOutlined />}
+                style={{ flexShrink: 0 }}
+                onClick={() =>
+                  copyLine(
+                    buildAiBootstrapPrompt(settings),
+                    "AI 自动配置提示词",
+                  )
+                }
+              >
+                复制给 AI 自动配置
+              </Button>
             </div>
 
             <div className="srow">
@@ -414,7 +362,7 @@ export const SettingsModal: React.FC<Props> = ({
               <div>
                 <div className="sname">失败告警</div>
                 <div className="sdesc">
-                  任务失败或服务器离线时发送 Windows 系统通知
+                  任务失败或服务器离线时发送系统通知
                 </div>
               </div>
               <Switch
@@ -430,7 +378,9 @@ export const SettingsModal: React.FC<Props> = ({
               <div>
                 <div className="sname">开机自启</div>
                 <div className="sdesc">
-                  登录 Windows 时自动启动控制台并静默驻留系统托盘
+                  {isMacOS
+                    ? "登录 macOS 时自动启动控制台并静默驻留顶部菜单栏"
+                    : "登录 Windows 时自动启动控制台并静默驻留系统托盘"}
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -592,72 +542,37 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
             </div>
 
-            <div style={{ paddingTop: 10 }}>
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  padding: 0,
-                  border: 0,
-                  background: "transparent",
-                  color: "var(--t2)",
-                  fontSize: 12,
-                  cursor: "pointer",
+            <div className="srow">
+              <div>
+                <div className="sname">默认并发服务器数</div>
+                <div className="sdesc">单个任务同时执行的服务器上限</div>
+              </div>
+              <InputNumber
+                min={1}
+                max={10}
+                value={settings.defaultConcurrency}
+                onChange={(val) => {
+                  if (val) onUpdateSettings({ defaultConcurrency: val });
                 }}
-              >
-                <RightOutlined
-                  style={{
-                    fontSize: 10,
-                    transform: showAdvanced ? "rotate(90deg)" : "none",
-                    transition: "transform .15s ease",
-                  }}
-                />
-                高级执行与系统策略
-              </button>
+                style={{ width: 88 }}
+              />
+            </div>
 
-              {showAdvanced && (
-                <div style={{ marginTop: 6 }}>
-                  <div className="srow">
-                    <div>
-                      <div className="sname">默认并发服务器数</div>
-                      <div className="sdesc">单个任务同时执行的服务器上限</div>
-                    </div>
-                    <InputNumber
-                      min={1}
-                      max={10}
-                      value={settings.defaultConcurrency}
-                      onChange={(val) => {
-                        if (val) onUpdateSettings({ defaultConcurrency: val });
-                      }}
-                      style={{ width: 88 }}
-                    />
-                  </div>
-
-                  <div
-                    className="srow"
-                    style={{ borderBottom: 0, paddingBottom: 2 }}
-                  >
-                    <div>
-                      <div className="sname">默认命令超时（秒）</div>
-                      <div className="sdesc">远程操作未显式指定时的超时上限</div>
-                    </div>
-                    <InputNumber
-                      min={5}
-                      max={1800}
-                      step={30}
-                      value={settings.defaultTimeoutSeconds}
-                      onChange={(val) => {
-                        if (val)
-                          onUpdateSettings({ defaultTimeoutSeconds: val });
-                      }}
-                      style={{ width: 88 }}
-                    />
-                  </div>
-                </div>
-              )}
+            <div className="srow" style={{ borderBottom: 0, paddingBottom: 2 }}>
+              <div>
+                <div className="sname">默认命令超时（秒）</div>
+                <div className="sdesc">远程操作未显式指定时的超时上限</div>
+              </div>
+              <InputNumber
+                min={5}
+                max={1800}
+                step={30}
+                value={settings.defaultTimeoutSeconds}
+                onChange={(val) => {
+                  if (val) onUpdateSettings({ defaultTimeoutSeconds: val });
+                }}
+                style={{ width: 88 }}
+              />
             </div>
           </>
         )}
@@ -787,7 +702,9 @@ export const SettingsModal: React.FC<Props> = ({
             </div>
             <div className="modal-foot">
               <span style={{ fontSize: 11, color: "var(--t4)" }}>
-                导入后将重新使用本机 DPAPI 加密存储
+                {isMacOS
+                  ? "导入后将重新使用本机钥匙串加密存储"
+                  : "导入后将重新使用本机 DPAPI 加密存储"}
               </span>
               <div style={{ display: "flex", gap: 8 }}>
                 <Button onClick={() => setImportOpen(false)}>取消</Button>

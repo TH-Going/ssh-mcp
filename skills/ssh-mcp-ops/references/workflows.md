@@ -33,7 +33,7 @@
 提交任务后记录 `id`（即 `jobId`）与 `revision`，调用 `job_wait({ jobId, afterRevision: revision })`：
 
 - `queued` / `running`：任务执行中；若等待超时（`timedOut: true`），携带最新返回的 `revision` 继续对同一 `jobId` 调用 `job_wait`。
-- `waiting_approval`：存在目标等待用户在 Windows 桌面控制台「待审批」面板处理。向用户说明目标服务器、`approvalReason`、`matchedPolicy` 与 `riskLevel`；待用户批准后继续对原 `jobId` 调用 `job_wait`。
+- `waiting_approval`：存在目标等待用户在桌面控制台「待审批」面板处理。向用户说明目标服务器、`approvalReason`、`matchedPolicy` 与 `riskLevel`；待用户批准后继续对原 `jobId` 调用 `job_wait`。
 - `succeeded`：全部目标退出码为 0，按需调用 `job_output_read` 提取输出摘要。
 - `partial_failure` / `failed`：逐台检查 `targets` 中的 `status`、`exitCode`、`error` 与可用输出，明确区分成功与失败节点。
 - `cancelled`：任务已取消（含人工拒绝审批或审批超时 15 分钟自动取消）。

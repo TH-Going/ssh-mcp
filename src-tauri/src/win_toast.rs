@@ -215,7 +215,7 @@ mod imp {
             });
     }
 
-    pub fn initialize<F>(data_dir: &Path, handler: F)
+    pub fn initialize<F>(_app: &tauri::AppHandle, data_dir: &Path, handler: F)
     where
         F: Fn(ToastActionEvent) + Send + Sync + 'static,
     {
@@ -570,11 +570,18 @@ mod imp {
 #[cfg(windows)]
 pub use imp::*;
 
-#[cfg(not(windows))]
-mod stub {
+#[cfg(target_os = "macos")]
+mod macos_imp {
     use std::collections::HashSet;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
     use std::path::Path;
-    use ssh_mcp_core::models::Approval;
+    use std::sync::{Arc, OnceLock};
+
+    use parking_lot::Mutex;
+    use ssh_mcp_core::models::{Approval, ApprovalRiskLevel};
+    use tauri::AppHandle;
+    use tauri_plugin_notification::NotificationExt;
 
     #[derive(Debug, Clone)]
     pub enum ToastActionEvent {
@@ -584,17 +591,219 @@ mod stub {
         OpenConsole,
     }
 
-    pub fn initialize<F>(_data_dir: &Path, _handler: F)
+    type ActionCallback = Arc<dyn Fn(ToastActionEvent) + Send + Sync + 'static>;
+
+    static ACTION_CALLBACK: OnceLock<ActionCallback> = OnceLock::new();
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+    static ACTIVE_APPROVAL_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    const ACTION_APPROVE: i32 = 1;
+    const ACTION_REJECT: i32 = 2;
+    const ACTION_OPEN_APPROVAL: i32 = 3;
+    const ACTION_OPEN_CONSOLE: i32 = 4;
+
+    extern "C" {
+        fn ssh_mcp_macos_toast_init(
+            cb: extern "C" fn(action_kind: i32, approval_id: *const c_char),
+        ) -> bool;
+        fn ssh_mcp_macos_toast_show_approval(
+            approval_id: *const c_char,
+            title: *const c_char,
+            subtitle: *const c_char,
+            body: *const c_char,
+        ) -> bool;
+        fn ssh_mcp_macos_toast_show_alert(title: *const c_char, body: *const c_char) -> bool;
+        fn ssh_mcp_macos_toast_remove_approval(approval_id: *const c_char);
+    }
+
+    fn active_ids() -> &'static Mutex<HashSet<String>> {
+        ACTIVE_APPROVAL_IDS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn to_cstring(raw: &str) -> CString {
+        let sanitized = raw.replace('\0', "");
+        CString::new(sanitized).unwrap_or_else(|_| CString::new("").unwrap())
+    }
+
+    extern "C" fn native_action_trampoline(action_kind: i32, approval_id_ptr: *const c_char) {
+        let approval_id = if approval_id_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(approval_id_ptr) }
+                .to_string_lossy()
+                .to_string()
+        };
+
+        let event = match action_kind {
+            ACTION_APPROVE if !approval_id.is_empty() => {
+                active_ids().lock().remove(&approval_id);
+                ToastActionEvent::Approve { approval_id }
+            }
+            ACTION_REJECT if !approval_id.is_empty() => {
+                active_ids().lock().remove(&approval_id);
+                ToastActionEvent::Reject { approval_id }
+            }
+            ACTION_OPEN_APPROVAL if !approval_id.is_empty() => {
+                active_ids().lock().remove(&approval_id);
+                ToastActionEvent::OpenApproval { approval_id }
+            }
+            ACTION_OPEN_CONSOLE => ToastActionEvent::OpenConsole,
+            _ => ToastActionEvent::OpenConsole,
+        };
+
+        if let Some(cb) = ACTION_CALLBACK.get() {
+            cb(event);
+        }
+    }
+
+    fn send_fallback_notification(title: &str, body: &str) {
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app
+                .notification()
+                .builder()
+                .title(title)
+                .body(body)
+                .show();
+        }
+    }
+
+    pub fn initialize<F>(app: &AppHandle, _data_dir: &Path, handler: F)
     where
         F: Fn(ToastActionEvent) + Send + Sync + 'static,
     {
+        let _ = APP_HANDLE.set(app.clone());
+        let _ = ACTION_CALLBACK.set(Arc::new(handler));
+
+        let ok = unsafe { ssh_mcp_macos_toast_init(native_action_trampoline) };
+        if !ok {
+            tracing::info!(
+                "macOS UNUserNotificationCenter interactive mode unavailable (not in .app bundle or init failed); falling back to standard notifications"
+            );
+        }
     }
 
-    pub fn show_approval_toast(_approval: &Approval) {}
-    pub fn show_alert_toast(_title: &str, _body: &str) {}
+    pub fn show_approval_toast(approval: &Approval) {
+        let risk_text = match approval.risk {
+            ApprovalRiskLevel::High => "高风险",
+            _ => "中风险",
+        };
+        let title = format!("待审批（{risk_text}）· {}", approval.server_name);
+        let sudo_suffix = if approval.sudo { "（sudo 提权）" } else { "" };
+        let subtitle = format!(
+            "{} 发起 {}{}",
+            approval.requester, approval.tool_label, sudo_suffix
+        );
+        let body = &approval.command_preview;
+
+        let c_id = to_cstring(&approval.id);
+        let c_title = to_cstring(&title);
+        let c_subtitle = to_cstring(&subtitle);
+        let c_body = to_cstring(body);
+
+        let shown_interactive = unsafe {
+            ssh_mcp_macos_toast_show_approval(
+                c_id.as_ptr(),
+                c_title.as_ptr(),
+                c_subtitle.as_ptr(),
+                c_body.as_ptr(),
+            )
+        };
+
+        if shown_interactive {
+            active_ids().lock().insert(approval.id.clone());
+        } else {
+            let fallback_body = format!("{subtitle}\n{body}");
+            send_fallback_notification(&title, &fallback_body);
+        }
+    }
+
+    pub fn show_alert_toast(title: &str, body: &str) {
+        let c_title = to_cstring(title);
+        let c_body = to_cstring(body);
+        let shown = unsafe { ssh_mcp_macos_toast_show_alert(c_title.as_ptr(), c_body.as_ptr()) };
+        if !shown {
+            send_fallback_notification(title, body);
+        }
+    }
+
+    pub fn remove_approval_toast(approval_id: &str) {
+        active_ids().lock().remove(approval_id);
+        let c_id = to_cstring(approval_id);
+        unsafe {
+            ssh_mcp_macos_toast_remove_approval(c_id.as_ptr());
+        }
+    }
+
+    pub fn sync_pending_approvals(pending_ids: &HashSet<String>) {
+        let stale_ids: Vec<String> = active_ids()
+            .lock()
+            .iter()
+            .filter(|id| !pending_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            remove_approval_toast(&id);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_imp::*;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod stub {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use ssh_mcp_core::models::{Approval, ApprovalRiskLevel};
+    use tauri::AppHandle;
+    use tauri_plugin_notification::NotificationExt;
+
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    #[derive(Debug, Clone)]
+    pub enum ToastActionEvent {
+        Approve { approval_id: String },
+        Reject { approval_id: String },
+        OpenApproval { approval_id: String },
+        OpenConsole,
+    }
+
+    pub fn initialize<F>(app: &AppHandle, _data_dir: &Path, _handler: F)
+    where
+        F: Fn(ToastActionEvent) + Send + Sync + 'static,
+    {
+        let _ = APP_HANDLE.set(app.clone());
+    }
+
+    pub fn show_approval_toast(approval: &Approval) {
+        let risk_text = match approval.risk {
+            ApprovalRiskLevel::High => "高风险",
+            _ => "中风险",
+        };
+        let title = format!("待审批（{risk_text}）· {}", approval.server_name);
+        let body = format!(
+            "{} 发起 {}\n{}",
+            approval.requester, approval.tool_label, approval.command_preview
+        );
+        show_alert_toast(&title, &body);
+    }
+
+    pub fn show_alert_toast(title: &str, body: &str) {
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app
+                .notification()
+                .builder()
+                .title(title)
+                .body(body)
+                .show();
+        }
+    }
+
     pub fn remove_approval_toast(_approval_id: &str) {}
     pub fn sync_pending_approvals(_pending_ids: &HashSet<String>) {}
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::*;

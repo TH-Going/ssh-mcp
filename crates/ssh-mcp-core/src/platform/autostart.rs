@@ -111,12 +111,104 @@ mod win {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::platform::user_home_dir;
+
+    const AGENT_LABEL: &str = "com.sshmcp.console";
+    const PLIST_FILENAME: &str = "com.sshmcp.console.plist";
+
+    fn launch_agent_plist_path() -> Option<PathBuf> {
+        user_home_dir().map(|home| {
+            home.join("Library")
+                .join("LaunchAgents")
+                .join(PLIST_FILENAME)
+        })
+    }
+
+    fn escape_xml(input: &str) -> String {
+        let mut out = String::with_capacity(input.len() + 16);
+        for ch in input.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    pub fn is_enabled() -> bool {
+        launch_agent_plist_path()
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+
+    pub fn set_enabled(enabled: bool, exe_path: &Path) -> CoreResult<()> {
+        let plist_path = launch_agent_plist_path().ok_or_else(|| {
+            CoreError::Internal("无法定位 macOS 用户目录以配置开机自启".to_string())
+        })?;
+
+        if !enabled {
+            if plist_path.exists() {
+                std::fs::remove_file(&plist_path).map_err(|e| {
+                    CoreError::Internal(format!("移除 macOS LaunchAgent 自启配置失败: {e}"))
+                })?;
+            }
+            return Ok(());
+        }
+
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CoreError::Internal(format!("创建 ~/Library/LaunchAgents 目录失败: {e}"))
+            })?;
+        }
+
+        let exe_escaped = escape_xml(&exe_path.to_string_lossy());
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe_escaped}</string>
+    <string>--minimized</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+        );
+
+        std::fs::write(&plist_path, plist.as_bytes()).map_err(|e| {
+            CoreError::Internal(format!("写入 macOS LaunchAgent 开机自启配置失败: {e}"))
+        })?;
+        Ok(())
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
         win::is_enabled()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_enabled()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         false
     }
@@ -127,7 +219,11 @@ pub fn set_autostart_enabled(enabled: bool, exe_path: &Path) -> CoreResult<()> {
     {
         win::set_enabled(enabled, exe_path)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_enabled(enabled, exe_path)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (enabled, exe_path);
         Ok(())

@@ -7,7 +7,6 @@ use ssh_mcp_core::models::{
     JobOutput, Server, ServerCreateRequest, ServerPatchRequest, SettingsUpdateRequest,
 };
 use ssh_mcp_core::platform::autostart::set_autostart_enabled;
-use ssh_mcp_core::skills_bundle::{auto_install_skills, SkillsSyncReport};
 use ssh_mcp_core::terminal::TerminalSessionInfo;
 use ssh_mcp_core::CoreRuntime;
 use tauri::State;
@@ -384,14 +383,6 @@ pub async fn terminal_close(state: State<'_, AppState>, session_id: String) -> R
         .terminals
         .close_session(&session_id)
         .await
-        .map_err(err_str)
-}
-
-#[tauri::command]
-pub async fn skills_sync_now() -> Result<SkillsSyncReport, String> {
-    tokio::task::spawn_blocking(|| auto_install_skills(None, None))
-        .await
-        .map_err(err_str)?
         .map_err(err_str)
 }
 

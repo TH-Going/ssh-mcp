@@ -229,7 +229,7 @@ pub fn install_skills_to_dir(target_skills_root: &Path) -> std::io::Result<usize
     Ok(written)
 }
 
-/// Automatically detects installed AI agent skill directories under `%USERPROFILE%`
+/// Automatically detects installed AI agent skill directories under the user's home directory
 /// (plus any directory implied by `client_name` or `explicit_dir`) and syncs all 7 `ssh-mcp-*` skills.
 pub fn auto_install_skills(
     client_name: Option<&str>,
@@ -243,29 +243,33 @@ pub fn auto_install_skills(
 
     if let Some(home) = user_home_dir() {
         let client_lower = client_name.unwrap_or("").to_ascii_lowercase();
-        let candidates: &[(&str, &str, &[&str])] = &[
-            (".gemini", ".gemini\\config\\skills", &["antigravity", "gemini"]),
-            (".codex", ".codex\\skills", &["codex"]),
-            (".claude", ".claude\\skills", &["claude"]),
-            (".agents", ".agents\\skills", &["agents", "amp", "opencode"]),
-            (".cursor", ".cursor\\skills", &["cursor"]),
-            (".windsurf", ".windsurf\\skills", &["windsurf", "codeium"]),
-            (".cline", ".cline\\skills", &["cline"]),
-            (".roo", ".roo\\skills", &["roo"]),
-            (".workbuddy", ".workbuddy\\skills", &["workbuddy", "codebuddy"]),
+        let candidates: &[(&str, &[&str], &[&str])] = &[
+            (".gemini", &[".gemini", "config", "skills"], &["antigravity", "gemini"]),
+            (".codex", &[".codex", "skills"], &["codex"]),
+            (".claude", &[".claude", "skills"], &["claude"]),
+            (".agents", &[".agents", "skills"], &["agents", "amp", "opencode"]),
+            (".cursor", &[".cursor", "skills"], &["cursor"]),
+            (".windsurf", &[".windsurf", "skills"], &["windsurf", "codeium"]),
+            (".cline", &[".cline", "skills"], &["cline"]),
+            (".roo", &[".roo", "skills"], &["roo"]),
+            (".workbuddy", &[".workbuddy", "skills"], &["workbuddy", "codebuddy"]),
         ];
 
-        for (probe_root, skills_subpath, keywords) in candidates {
+        for (probe_root, skills_segments, keywords) in candidates {
             let root_exists = home.join(probe_root).exists();
             let client_matches = keywords.iter().any(|kw| client_lower.contains(kw));
             if root_exists || client_matches {
-                targets.push(home.join(skills_subpath));
+                let mut target = home.clone();
+                for seg in *skills_segments {
+                    target.push(seg);
+                }
+                targets.push(target);
             }
         }
 
-        // Fallback if a fresh machine has none of the dot-folders yet: create `.agents\skills`.
+        // Fallback if a fresh machine has none of the dot-folders yet: create `~/.agents/skills`.
         if targets.is_empty() {
-            targets.push(home.join(".agents\\skills"));
+            targets.push(home.join(".agents").join("skills"));
         }
     }
 
@@ -293,8 +297,10 @@ pub fn auto_install_skills(
 }
 
 fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    home.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
