@@ -37,13 +37,20 @@ static NSString *safe_nsstring(const char *raw) {
              (void (^)(UNNotificationPresentationOptions options))completionHandler {
     (void)center;
     (void)notification;
-    if (@available(macOS 11.0, *)) {
+    NSOperatingSystemVersion macos11 = {11, 0, 0};
+    if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:macos11]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
         completionHandler(UNNotificationPresentationOptionBanner |
                           UNNotificationPresentationOptionList |
                           UNNotificationPresentationOptionSound);
+#pragma clang diagnostic pop
     } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         completionHandler(UNNotificationPresentationOptionAlert |
                           UNNotificationPresentationOptionSound);
+#pragma clang diagnostic pop
     }
 }
 

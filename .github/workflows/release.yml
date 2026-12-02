@@ -39,14 +39,14 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      - name: Run Rust workspace tests
-        run: cargo test --workspace
-
       - name: Build signed Chinese NSIS installer
         run: pnpm build:installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
 
       - name: Stage Windows release artifacts
         run: node scripts/stage-release-artifacts.mjs --target x86_64-pc-windows-msvc
@@ -100,18 +100,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      - name: Run Rust workspace tests on macOS
-        if: matrix.run_tests
-        run: cargo test --workspace
-        env:
-          SSH_MCP_TEST_ALLOW_EPHEMERAL_KEK: "1"
-
       - name: Build ad-hoc signed macOS app & updater bundle
         run: pnpm build:installer -- --target ${{ matrix.target }} --bundles app
         env:
           CI: "true"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Run Rust workspace tests on macOS
+        if: matrix.run_tests
+        run: cargo test --workspace
+        env:
+          SSH_MCP_TEST_ALLOW_EPHEMERAL_KEK: "1"
 
       - name: Stage macOS release artifacts
         run: node scripts/stage-release-artifacts.mjs --target ${{ matrix.target }}
