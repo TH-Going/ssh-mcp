@@ -58,6 +58,39 @@ pub fn sha256_file_prefixed(path: &Path) -> CoreResult<String> {
     Ok(format!("sha256:{}", hex_encode(&hasher.finalize())))
 }
 
+/// Copies `src` to `dst` in streaming chunks while simultaneously computing its lowercase hex SHA-256.
+/// Returns `(prefixed_digest, bytes_copied)`. Removes `dst` if any I/O error occurs mid-copy.
+pub fn copy_file_with_sha256_prefixed(src: &Path, dst: &Path) -> CoreResult<(String, u64)> {
+    use std::io::{Read, Write};
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+
+    let res: std::io::Result<()> = (|| {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+            total += n as u64;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+
+    drop(writer);
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(dst);
+        return Err(err.into());
+    }
+
+    Ok((format!("sha256:{}", hex_encode(&hasher.finalize())), total))
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

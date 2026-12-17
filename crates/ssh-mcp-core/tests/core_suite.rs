@@ -588,3 +588,305 @@ fn embedded_skills_bundle_installs_all_seven_skills_idempotently() {
         "future v99 skill"
     );
 }
+
+#[test]
+fn failed_job_alert_flag_fires_at_most_once_and_is_idempotent() {
+    use ssh_mcp_core::db::TargetFinishExtra;
+    use ssh_mcp_core::models::TargetStatus;
+
+    let db = AppDatabase::in_memory_for_test().unwrap();
+    let s1 = db
+        .create_server(ServerCreateRequest {
+            name: "node-1".to_string(),
+            host: "10.0.9.1".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            environment: "生产".to_string(),
+            control_mode: ControlMode::Direct,
+            authentication: SshAuthentication::Password {
+                password: "pw".to_string(),
+            },
+            sudo_password: None,
+        })
+        .unwrap();
+    let s2 = db
+        .create_server(ServerCreateRequest {
+            name: "node-2".to_string(),
+            host: "10.0.9.2".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            environment: "生产".to_string(),
+            control_mode: ControlMode::Direct,
+            authentication: SshAuthentication::Password {
+                password: "pw".to_string(),
+            },
+            sudo_password: None,
+        })
+        .unwrap();
+
+    let op = ToolOperation::ServerCheck;
+    let (job, _) = db
+        .create_job(
+            &[s1.id.clone(), s2.id.clone()],
+            "tester",
+            None,
+            &op,
+            &op,
+            None,
+            |srv, o| evaluate_approval_policy(srv, o, &ApprovalPolicyContext::default()),
+        )
+        .unwrap();
+    let t1 = &job.targets[0].id;
+    let t2 = &job.targets[1].id;
+
+    // t1 fails while t2 is still queued -> job stays queued, no alert yet.
+    assert!(db.mark_target_running(t1, "a.log").unwrap());
+    let (_, st1, alert1) = db
+        .finish_target(
+            t1,
+            TargetStatus::Failed,
+            Some(1),
+            Some("boom"),
+            4,
+            TargetFinishExtra::default(),
+        )
+        .unwrap();
+    assert_eq!(st1, ssh_mcp_core::models::JobStatus::Queued);
+    assert!(!alert1);
+
+    // Calling finish_target again on an already-terminal target must be a no-op with alert=false.
+    let (_, _, alert1_dup) = db
+        .finish_target(
+            t1,
+            TargetStatus::Failed,
+            Some(1),
+            Some("boom"),
+            4,
+            TargetFinishExtra::default(),
+        )
+        .unwrap();
+    assert!(!alert1_dup);
+
+    // t2 also fails -> job transitions to failed and fires alert exactly once.
+    assert!(db.mark_target_running(t2, "b.log").unwrap());
+    let (_, st2, alert2) = db
+        .finish_target(
+            t2,
+            TargetStatus::Failed,
+            Some(2),
+            Some("boom2"),
+            5,
+            TargetFinishExtra::default(),
+        )
+        .unwrap();
+    assert_eq!(st2, ssh_mcp_core::models::JobStatus::Failed);
+    assert!(alert2);
+
+    // Repeated finish calls cannot re-fire failure alert for the same job.
+    let (_, _, alert2_dup) = db
+        .finish_target(
+            t2,
+            TargetStatus::Failed,
+            Some(2),
+            Some("boom2"),
+            5,
+            TargetFinishExtra::default(),
+        )
+        .unwrap();
+    assert!(!alert2_dup);
+}
+
+#[tokio::test]
+async fn disabled_auto_refresh_makes_zero_tcp_connections_on_startup_and_focus() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use ssh_mcp_core::metrics::MetricsScheduler;
+    use ssh_mcp_core::models::SettingsUpdateRequest;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let accept_task = tokio::spawn(async move {
+        loop {
+            if listener.accept().await.is_ok() {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let db = AppDatabase::in_memory_for_test().unwrap();
+    db.update_raw_settings(&SettingsUpdateRequest {
+        refresh_interval_seconds: Some(0),
+        failure_alerts_enabled: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let srv = db
+        .create_server(ServerCreateRequest {
+            name: "local-probe-trap".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "ops".to_string(),
+            environment: "测试".to_string(),
+            control_mode: ControlMode::Direct,
+            authentication: SshAuthentication::Password {
+                password: "pw".to_string(),
+            },
+            sudo_password: None,
+        })
+        .unwrap();
+    db.set_trusted_host_key_direct(&srv.id, Some("SHA256:FAKE"))
+        .unwrap();
+
+    let ssh = SshService::new(Arc::clone(&db), Arc::new(NoopEventSink));
+    let sched = MetricsScheduler::new_with_startup_delay(
+        Arc::clone(&db),
+        ssh,
+        Duration::from_millis(10),
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sched.set_window_visible(false);
+    sched.notify_settings_changed();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sched.set_window_visible(true);
+    sched.notify_settings_changed();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    sched.shutdown();
+    accept_task.abort();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "MetricsScheduler must not open any TCP socket when refresh_interval_seconds == 0"
+    );
+}
+
+#[test]
+fn copy_file_with_sha256_matches_standalone_hash_and_bytes() {
+    use ssh_mcp_core::security::{copy_file_with_sha256_prefixed, sha256_file_prefixed};
+
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("payload.bin");
+    let dst = temp.path().join("payload.upload");
+    let mut data = Vec::with_capacity(600_000);
+    for i in 0..600_000usize {
+        data.push((i % 251) as u8);
+    }
+    std::fs::write(&src, &data).unwrap();
+
+    let (digest, copied) = copy_file_with_sha256_prefixed(&src, &dst).unwrap();
+    assert_eq!(copied, data.len() as u64);
+    assert_eq!(digest, sha256_file_prefixed(&src).unwrap());
+    assert_eq!(digest, sha256_file_prefixed(&dst).unwrap());
+}
+
+#[tokio::test]
+async fn upload_snapshot_kept_while_active_and_cleaned_on_reject_or_cancel() {
+    use ssh_mcp_core::models::JobCreateRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let out_dir = temp.path().join("out");
+    let staging_dir = out_dir.join("staging");
+    let src = temp.path().join("payload.bin");
+    std::fs::write(&src, b"snapshot-cleanup-test").unwrap();
+
+    let count_uploads = || -> usize {
+        std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".upload"))
+            .count()
+    };
+
+    let db = AppDatabase::in_memory_for_test().unwrap();
+    let make_srv = |name: &str, host: &str| {
+        db.create_server(ServerCreateRequest {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            environment: "测试".to_string(),
+            control_mode: ControlMode::Approval,
+            authentication: SshAuthentication::Password {
+                password: "pw".to_string(),
+            },
+            sudo_password: None,
+        })
+        .unwrap()
+    };
+    let s1 = make_srv("up-1", "10.0.10.1");
+    let s2 = make_srv("up-2", "10.0.10.2");
+
+    let events = Arc::new(NoopEventSink);
+    let ssh = SshService::new(Arc::clone(&db), events.clone());
+    let jobs = JobService::new(Arc::clone(&db), ssh, events, out_dir).unwrap();
+
+    let make_op = || ToolOperation::FileUpload {
+        local_path: src.to_string_lossy().to_string(),
+        remote_path: "/tmp/payload.bin".to_string(),
+        overwrite: true,
+        timeout_seconds: None,
+        reason: Some("test upload".to_string()),
+        content_digest: None,
+    };
+
+    // 1. Multi-target upload: snapshot must stay until the last target finishes.
+    let job1 = jobs
+        .create(JobCreateRequest {
+            server_ids: vec![s1.id.clone(), s2.id.clone()],
+            operation: make_op(),
+            requester: Some("tester".to_string()),
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(count_uploads(), 1);
+    assert!(db.get_finished_upload_snapshot_path(&job1.id).unwrap().is_none());
+
+    let approvals = db.list_pending_approvals().unwrap();
+    assert_eq!(approvals.len(), 2);
+
+    jobs.decide_approval(
+        &approvals[0].id,
+        &ApprovalDecisionRequest {
+            decision: ApprovalDecision::Reject,
+            expected_request_digest: approvals[0].request_digest.clone(),
+            reason: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(count_uploads(), 1);
+    assert!(db.get_finished_upload_snapshot_path(&job1.id).unwrap().is_none());
+
+    jobs.decide_approval(
+        &approvals[1].id,
+        &ApprovalDecisionRequest {
+            decision: ApprovalDecision::Reject,
+            expected_request_digest: approvals[1].request_digest.clone(),
+            reason: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(count_uploads(), 0);
+    assert!(db.get_finished_upload_snapshot_path(&job1.id).unwrap().is_some());
+
+    // 2. Cancelling a pending upload job cleans up its snapshot immediately.
+    let job2 = jobs
+        .create(JobCreateRequest {
+            server_ids: vec![s1.id.clone()],
+            operation: make_op(),
+            requester: Some("tester".to_string()),
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(count_uploads(), 1);
+    jobs.cancel(&job2.id).unwrap();
+    assert_eq!(count_uploads(), 0);
+
+    jobs.shutdown();
+}

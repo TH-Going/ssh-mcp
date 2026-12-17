@@ -132,7 +132,13 @@ impl AppDatabase {
                 params![now],
             )?;
             for jid in job_ids {
-                recompute_job_status(&conn, &jid, &now)?;
+                let status = recompute_job_status(&conn, &jid, &now)?;
+                if matches!(status, JobStatus::Failed | JobStatus::PartialFailure) {
+                    conn.execute(
+                        "UPDATE jobs SET failure_alerted = 1 WHERE id = ?1",
+                        params![jid],
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1016,24 +1022,31 @@ impl AppDatabase {
             .transpose()?;
 
         let mut conn = self.conn.lock();
-        let job_id: String = conn.query_row(
-            "SELECT job_id FROM job_targets WHERE id = ?1",
+        let (job_id, target_status_str): (String, String) = conn.query_row(
+            "SELECT job_id, status FROM job_targets WHERE id = ?1",
             params![target_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let prev_job_status: String = conn.query_row(
-            "SELECT status FROM jobs WHERE id = ?1",
+        let (prev_job_status, already_alerted): (String, bool) = conn.query_row(
+            "SELECT status, failure_alerted != 0 FROM jobs WHERE id = ?1",
             params![job_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
+        if !matches!(
+            target_status_str.as_str(),
+            "queued" | "waiting_approval" | "running"
+        ) {
+            return Ok((job_id, JobStatus::from_db(&prev_job_status), false));
+        }
+
         let tx = conn.transaction()?;
-        tx.execute(
+        let updated_rows = tx.execute(
             "UPDATE job_targets SET
                 status = ?1, exit_code = ?2, error = ?3, output_bytes = ?4,
                 output_truncated = ?5, executed_command = ?6, result_json = ?7,
                 finished_at = ?8
-             WHERE id = ?9",
+             WHERE id = ?9 AND status IN ('queued', 'waiting_approval', 'running')",
             params![
                 status.as_str(),
                 exit_code,
@@ -1046,8 +1059,19 @@ impl AppDatabase {
                 target_id
             ],
         )?;
+        if updated_rows == 0 {
+            return Ok((job_id, JobStatus::from_db(&prev_job_status), false));
+        }
 
         let next_job_status = recompute_job_status(&tx, &job_id, &now)?;
+        let should_alert = !already_alerted
+            && matches!(next_job_status, JobStatus::Failed | JobStatus::PartialFailure);
+        if should_alert {
+            tx.execute(
+                "UPDATE jobs SET failure_alerted = 1 WHERE id = ?1 AND failure_alerted = 0",
+                params![job_id],
+            )?;
+        }
         insert_audit(
             &tx,
             "job.target_finished",
@@ -1056,10 +1080,7 @@ impl AppDatabase {
         )?;
         tx.commit()?;
 
-        let newly_failed = !matches!(prev_job_status.as_str(), "failed" | "partial_failure")
-            && matches!(next_job_status, JobStatus::Failed | JobStatus::PartialFailure);
-
-        Ok((job_id, next_job_status, newly_failed))
+        Ok((job_id, next_job_status, should_alert))
     }
 
     pub fn cancel_job(&self, job_id: &str) -> CoreResult<Job> {
@@ -1088,6 +1109,24 @@ impl AppDatabase {
 
         get_job_inner(&conn, job_id)?
             .ok_or_else(|| CoreError::NotFound("任务不存在".to_string()))
+    }
+
+    pub fn get_finished_upload_snapshot_path(&self, job_id: &str) -> CoreResult<Option<String>> {
+        let conn = self.conn.lock();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT status, execution_json FROM jobs WHERE id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status_str, exec_json)) = row else {
+            return Ok(None);
+        };
+        if JobStatus::from_db(&status_str).is_active() {
+            return Ok(None);
+        }
+        Ok(extract_upload_snapshot_path(&exec_json))
     }
 
     pub fn delete_job(&self, job_id: &str) -> CoreResult<Vec<String>> {
@@ -1888,15 +1927,22 @@ fn collect_job_files(conn: &Connection, job_id: &str) -> CoreResult<Vec<String>>
         )
         .optional()?
     {
-        if let Ok(ToolOperation::FileUpload { local_path, .. }) =
-            serde_json::from_str::<ToolOperation>(&exec_json)
-        {
-            if local_path.ends_with(".upload") {
-                paths.push(local_path);
-            }
+        if let Some(snap) = extract_upload_snapshot_path(&exec_json) {
+            paths.push(snap);
         }
     }
     Ok(paths)
+}
+
+fn extract_upload_snapshot_path(exec_json: &str) -> Option<String> {
+    if let Ok(ToolOperation::FileUpload { local_path, .. }) =
+        serde_json::from_str::<ToolOperation>(exec_json)
+    {
+        if local_path.ends_with(".upload") {
+            return Some(local_path);
+        }
+    }
+    None
 }
 
 fn validate_authentication(auth: &SshAuthentication) -> CoreResult<()> {

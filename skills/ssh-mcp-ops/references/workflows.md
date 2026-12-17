@@ -20,7 +20,7 @@
 | 预览 Docker 安全清理计划 | `docker_cleanup_preview` | 只读；单次绑定 1 台 `serverId`，返回 15 分钟有效的 `cleanupPlanId` |
 | 执行 Docker 清理计划 | `docker_cleanup_execute` | 仅接收 `cleanupPlanId` 与 `reason`；删除前二次校验对象摘要 |
 | 执行专用工具无法覆盖的命令 | `shell_execute` | 需审批模式下纯只读查询（含安全管道与 `sudo`）免审批；变更命令须传入忠实于用户意图的 `command`、`sudo` 与 `reason` |
-| 本机文件原子上传至远端 | `file_upload` | 写操作；创建任务时锁定本机快照哈希，传入 `reason` |
+| 本机文件原子上传至远端 | `file_upload` | 写操作；创建任务时锁定本机快照哈希，传入 `reason`；超过 64 MiB 时工具内部自动透明分片断点续传、重连重试、远端合并与 SHA-256 校验，无需手动拆分。若 `job_wait` 返回 `timedOut: true` 继续等待同一 `jobId`；即使因长时间断网失败，重新提交同一文件 `file_upload` 也会自动复用远端已完成分片 |
 | 远端文件原子下载至本机 | `file_download` | 写操作；默认 `overwrite: false`，传入 `reason` |
 | 查看最近持久任务 | `jobs_list` | 用于找回既有任务 |
 | 读取单个任务快照 | `job_get` | 立即返回当前任务及各目标状态与 `revision` |

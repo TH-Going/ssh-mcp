@@ -150,7 +150,7 @@ export const App: React.FC = () => {
   }, [loadSnapshot]);
 
   // Configurable UI auto-refresh interval
-  const refreshInterval = settings?.refreshIntervalSeconds ?? 5;
+  const refreshInterval = settings?.refreshIntervalSeconds ?? 0;
   useEffect(() => {
     if (!refreshInterval) return undefined;
     const timer = window.setInterval(() => {

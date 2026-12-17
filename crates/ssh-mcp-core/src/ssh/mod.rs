@@ -10,9 +10,9 @@ use parking_lot::Mutex;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{decode_secret_key, load_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{client, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Sig};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -27,9 +27,18 @@ use crate::models::{
     ConnectionStatus, DirectProbeResult, DockerCleanupTarget, Server, ServerMetrics,
     SshAuthentication, ToolOperation,
 };
-use crate::security::{redact_json_value, redact_text};
+use crate::security::{hex_encode, redact_json_value, redact_text, sha256_file_prefixed};
 
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const SFTP_REQUEST_TIMEOUT_SECS: u64 = 120;
+const SFTP_MAX_CONCURRENT_WRITES: usize = 32;
+const SFTP_MAX_CONCURRENT_READS: usize = 32;
+const SFTP_WRITE_PACKET_LEN: u32 = 32 * 1024;
+const SFTP_IO_BUFFER_BYTES: usize = 256 * 1024;
+/// Files strictly larger than this threshold use transparent chunked resumable upload.
+const CHUNKED_UPLOAD_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const CHUNKED_UPLOAD_PART_BYTES: u64 = 16 * 1024 * 1024;
+const CHUNKED_UPLOAD_MAX_RETRIES: usize = 4;
 const METRICS_SCRIPT: &str = r#"read _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
 sleep 0.15
 read _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
@@ -96,12 +105,28 @@ impl SshService {
         server: &Server,
         collect_metrics: bool,
     ) -> CoreResult<DirectProbeResult> {
-        let cancel = CancellationToken::new();
+        self.probe_server_with_cancel(server, collect_metrics, CancellationToken::new())
+            .await
+    }
+
+    pub async fn probe_server_with_cancel(
+        &self,
+        server: &Server,
+        collect_metrics: bool,
+        cancel: CancellationToken,
+    ) -> CoreResult<DirectProbeResult> {
         let conn = self.connect(server, &cancel).await?;
         let latency_ms = conn.latency_ms;
 
         let mut metrics = None;
         if collect_metrics {
+            if cancel.is_cancelled() {
+                let _ = conn
+                    .handle
+                    .disconnect(Disconnect::ByApplication, "", "en")
+                    .await;
+                return Err(CoreError::Cancelled);
+            }
             if let Ok(raw) = self
                 .exec_raw(&conn.handle, METRICS_SCRIPT, false, None, 15, &cancel)
                 .await
@@ -116,6 +141,10 @@ impl SshService {
             .handle
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         let (updated, _) = self.db.update_connection_probe(
             &server.id,
@@ -139,6 +168,26 @@ impl SshService {
         default_timeout_secs: u32,
         cancel: CancellationToken,
     ) -> CoreResult<ExecutionResult> {
+        if let ToolOperation::FileUpload {
+            local_path,
+            remote_path,
+            overwrite,
+            content_digest,
+            ..
+        } = operation
+        {
+            return self
+                .execute_file_upload(
+                    server,
+                    local_path,
+                    remote_path,
+                    *overwrite,
+                    content_digest.as_deref(),
+                    &cancel,
+                )
+                .await;
+        }
+
         let mut conn = self.connect(server, &cancel).await?;
         let latency_ms = conn.latency_ms;
 
@@ -169,31 +218,7 @@ impl SshService {
                     executed_command: None,
                 })
             }
-            ToolOperation::FileUpload {
-                local_path,
-                remote_path,
-                overwrite,
-                ..
-            } => {
-                let logical = format!("sftp upload {local_path} -> {remote_path}");
-                self.sftp_upload(&conn.handle, local_path, remote_path, *overwrite, &cancel)
-                    .await?;
-                let _ = self.db.update_connection_probe(
-                    &server.id,
-                    ConnectionStatus::Online,
-                    Some(latency_ms),
-                    None,
-                    None,
-                );
-                Ok(ExecutionResult {
-                    exit_code: Some(0),
-                    stdout: format!("已上传到 {remote_path}\n"),
-                    stderr: String::new(),
-                    structured_result: None,
-                    output_truncated: false,
-                    executed_command: Some(redact_text(&logical, &conn.secrets)),
-                })
-            }
+            ToolOperation::FileUpload { .. } => unreachable!("handled by execute_file_upload"),
             ToolOperation::FileDownload {
                 remote_path,
                 local_path,
@@ -636,14 +661,10 @@ impl SshService {
         })
     }
 
-    async fn sftp_upload(
+    async fn open_sftp_session(
         &self,
         handle: &client::Handle<SshClientHandler>,
-        local_path: &str,
-        remote_path: &str,
-        overwrite: bool,
-        cancel: &CancellationToken,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<SftpSession> {
         let channel = handle
             .channel_open_session()
             .await
@@ -653,9 +674,506 @@ impl SshService {
             .await
             .map_err(|e| CoreError::Ssh(format!("启动 SFTP 子系统失败: {e}")))?;
 
-        let sftp = SftpSession::new(channel.into_stream())
+        let sftp = SftpSession::new_with_config(channel.into_stream(), build_sftp_config())
             .await
             .map_err(|e| CoreError::Ssh(format!("SFTP 握手失败: {e}")))?;
+        Ok(sftp)
+    }
+
+    async fn execute_file_upload(
+        &self,
+        server: &Server,
+        local_path: &str,
+        remote_path: &str,
+        overwrite: bool,
+        content_digest: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<ExecutionResult> {
+        let meta = tokio::fs::metadata(local_path).await.map_err(|e| {
+            CoreError::InvalidInput(format!("无法读取待上传本机文件 ({local_path}): {e}"))
+        })?;
+        let total_size = meta.len();
+        let logical = format!("sftp upload {local_path} -> {remote_path}");
+
+        if should_use_chunked_upload(total_size) {
+            let digest_prefixed = match content_digest.filter(|s| !s.trim().is_empty()) {
+                Some(d) => d.to_string(),
+                None => {
+                    let p = local_path.to_string();
+                    tokio::task::spawn_blocking(move || sha256_file_prefixed(Path::new(&p)))
+                        .await
+                        .map_err(|e| CoreError::Internal(format!("计算文件摘要失败: {e}")))??
+                }
+            };
+            let (summary, latency_ms, secrets) = self
+                .sftp_upload_chunked(
+                    server,
+                    local_path,
+                    remote_path,
+                    overwrite,
+                    total_size,
+                    &digest_prefixed,
+                    cancel,
+                )
+                .await?;
+            let _ = self.db.update_connection_probe(
+                &server.id,
+                ConnectionStatus::Online,
+                Some(latency_ms),
+                None,
+                None,
+            );
+            let mut secrets = secrets;
+            let exec_cmd = redact_text(&logical, &secrets);
+            for s in &mut secrets {
+                zeroize::Zeroize::zeroize(s);
+            }
+            return Ok(ExecutionResult {
+                exit_code: Some(0),
+                stdout: format!(
+                    "已通过分片续传上传到 {remote_path}（{total_size} 字节，共 {} 片，复用 {} 片，重试 {} 次，SHA-256 校验通过）\n",
+                    summary.total_parts, summary.reused_parts, summary.retried_attempts
+                ),
+                stderr: String::new(),
+                structured_result: Some(serde_json::json!({
+                    "mode": "chunked",
+                    "remotePath": remote_path,
+                    "totalBytes": total_size,
+                    "chunkBytes": CHUNKED_UPLOAD_PART_BYTES,
+                    "totalParts": summary.total_parts,
+                    "reusedParts": summary.reused_parts,
+                    "uploadedParts": summary.uploaded_parts,
+                    "retriedAttempts": summary.retried_attempts,
+                    "sha256": summary.expected_sha256,
+                })),
+                output_truncated: false,
+                executed_command: Some(exec_cmd),
+            });
+        }
+
+        let mut last_err: Option<CoreError> = None;
+        for attempt in 0..=1 {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let mut conn = match self.connect(server, cancel).await {
+                Ok(c) => c,
+                Err(e) => {
+                    if attempt == 0 && !matches!(e, CoreError::Cancelled | CoreError::HostKeyRequired { .. } | CoreError::HostKeyChanged { .. }) {
+                        last_err = Some(e);
+                        sleep_with_cancel(Duration::from_secs(2), cancel).await?;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            let latency_ms = conn.latency_ms;
+            let upload_res = self
+                .sftp_upload(&conn.handle, local_path, remote_path, overwrite, cancel)
+                .await;
+            let _ = conn
+                .handle
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+            let exec_cmd = redact_text(&logical, &conn.secrets);
+            for s in &mut conn.secrets {
+                zeroize::Zeroize::zeroize(s);
+            }
+            match upload_res {
+                Ok(()) => {
+                    let _ = self.db.update_connection_probe(
+                        &server.id,
+                        ConnectionStatus::Online,
+                        Some(latency_ms),
+                        None,
+                        None,
+                    );
+                    return Ok(ExecutionResult {
+                        exit_code: Some(0),
+                        stdout: format!("已上传到 {remote_path}（{total_size} 字节）\n"),
+                        stderr: String::new(),
+                        structured_result: None,
+                        output_truncated: false,
+                        executed_command: Some(exec_cmd),
+                    });
+                }
+                Err(e) if attempt == 0 && is_retryable_transfer_error(&e) => {
+                    last_err = Some(e);
+                    sleep_with_cancel(Duration::from_secs(2), cancel).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| CoreError::Ssh("SFTP 上传失败".to_string())))
+    }
+
+    async fn sftp_upload_chunked(
+        &self,
+        server: &Server,
+        local_path: &str,
+        remote_path: &str,
+        overwrite: bool,
+        total_size: u64,
+        digest_prefixed: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<(ChunkedUploadSummary, u32, Vec<String>)> {
+        let expected_sha256 = digest_prefixed
+            .strip_prefix("sha256:")
+            .unwrap_or(digest_prefixed)
+            .to_ascii_lowercase();
+        let (parent, base) = split_remote_path(remote_path);
+        let stage_dir = build_chunk_stage_dir(&parent, &base, &expected_sha256);
+        let assembled_tmp = if parent == "/" {
+            format!("/.{base}.ssc-{}.tmp", Uuid::new_v4())
+        } else {
+            format!("{parent}/.{base}.ssc-{}.tmp", Uuid::new_v4())
+        };
+        let chunks = plan_chunks(total_size, CHUNKED_UPLOAD_PART_BYTES);
+        let total_parts = chunks.len();
+
+        // 1. Pre-flight check & upload each chunk, keeping a single SftpSession open across
+        //    healthy chunks and only reopening on failure/reconnect.
+        let (mut active_conn, mut active_sftp, mut last_latency_ms, mut last_secrets) = {
+            let init_conn = self.connect(server, cancel).await?;
+            let latency = init_conn.latency_ms;
+            let secrets = init_conn.secrets.clone();
+            let preflight_res: CoreResult<SftpSession> = async {
+                let sftp = self.open_sftp_session(&init_conn.handle).await?;
+                let exists = sftp
+                    .try_exists(remote_path)
+                    .await
+                    .map_err(|e| CoreError::Ssh(format!("检查远程文件失败: {e}")))?;
+                if exists && !overwrite {
+                    let _ = sftp.close().await;
+                    return Err(CoreError::Conflict(
+                        "远程文件已存在，必须明确开启 overwrite 允许覆盖".to_string(),
+                    ));
+                }
+                if !sftp.try_exists(&stage_dir).await.unwrap_or(false) {
+                    sftp.create_dir(&stage_dir).await.map_err(|e| {
+                        CoreError::Ssh(format!("无法创建远程分片临时目录 ({stage_dir}): {e}"))
+                    })?;
+                }
+                Ok(sftp)
+            }
+            .await;
+            match preflight_res {
+                Ok(sftp) => (Some(init_conn), Some(sftp), latency, secrets),
+                Err(e) => {
+                    let mut secrets = secrets;
+                    for s in &mut secrets {
+                        zeroize::Zeroize::zeroize(s);
+                    }
+                    disconnect_and_zeroize(init_conn).await;
+                    return Err(e);
+                }
+            }
+        };
+        let mut reused_parts = 0usize;
+        let mut uploaded_parts = 0usize;
+        let mut retried_attempts = 0usize;
+
+        // 2. Upload each chunk with size-based resume + per-chunk retry & fresh SSH reconnect.
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let part_name = format!("part-{idx:05}");
+            let part_remote = format!("{stage_dir}/{part_name}");
+            let part_tmp = format!("{stage_dir}/.{part_name}.writing");
+
+            let mut part_done = false;
+            let mut last_err: Option<CoreError> = None;
+
+            for attempt in 0..=CHUNKED_UPLOAD_MAX_RETRIES {
+                if cancel.is_cancelled() {
+                    close_active_transfer(&mut active_sftp, &mut active_conn).await;
+                    zeroize_secrets(&mut last_secrets);
+                    return Err(CoreError::Cancelled);
+                }
+
+                if attempt > 0 {
+                    retried_attempts += 1;
+                    close_active_transfer(&mut active_sftp, &mut active_conn).await;
+                    let backoff = Duration::from_secs(2u64.pow((attempt as u32).min(4)).min(15));
+                    if let Err(e) = sleep_with_cancel(backoff, cancel).await {
+                        zeroize_secrets(&mut last_secrets);
+                        return Err(e);
+                    }
+                }
+
+                if active_conn.is_none() {
+                    match self.connect(server, cancel).await {
+                        Ok(c) => {
+                            last_latency_ms = c.latency_ms;
+                            zeroize_secrets(&mut last_secrets);
+                            last_secrets = c.secrets.clone();
+                            active_conn = Some(c);
+                        }
+                        Err(e) => {
+                            let retryable = is_retryable_transfer_error(&e);
+                            last_err = Some(e);
+                            if !retryable || attempt == CHUNKED_UPLOAD_MAX_RETRIES {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if active_sftp.is_none() {
+                    let handle = &active_conn.as_ref().expect("active_conn set").handle;
+                    match self.open_sftp_session(handle).await {
+                        Ok(sftp) => {
+                            if !sftp.try_exists(&stage_dir).await.unwrap_or(false) {
+                                let _ = sftp.create_dir(&stage_dir).await;
+                            }
+                            active_sftp = Some(sftp);
+                        }
+                        Err(e) => {
+                            let retryable = is_retryable_transfer_error(&e);
+                            last_err = Some(e);
+                            if !retryable || attempt == CHUNKED_UPLOAD_MAX_RETRIES {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let sftp = active_sftp.as_ref().expect("active_sftp set");
+                let step_res: CoreResult<bool> = async {
+                    if let Ok(remote_meta) = sftp.metadata(&part_remote).await {
+                        if remote_meta.size == Some(chunk.len) {
+                            return Ok(true);
+                        }
+                        let _ = sftp.remove_file(&part_remote).await;
+                    }
+                    let _ = sftp.remove_file(&part_tmp).await;
+
+                    let mut src = tokio::fs::File::open(local_path).await?;
+                    src.seek(std::io::SeekFrom::Start(chunk.offset)).await?;
+                    let mut dst = sftp.create(&part_tmp).await.map_err(|e| {
+                        CoreError::Ssh(format!(
+                            "无法创建远程分片文件 ({part_name}): {e}"
+                        ))
+                    })?;
+
+                    let mut remaining = chunk.len;
+                    let mut buf = vec![0u8; SFTP_IO_BUFFER_BYTES];
+                    let write_res: CoreResult<()> = async {
+                        while remaining > 0 {
+                            if cancel.is_cancelled() {
+                                return Err(CoreError::Cancelled);
+                            }
+                            let want = remaining.min(buf.len() as u64) as usize;
+                            let n = src.read(&mut buf[..want]).await?;
+                            if n == 0 {
+                                return Err(CoreError::Ssh(format!(
+                                    "本机文件在读取分片 {part_name} 时提前结束"
+                                )));
+                            }
+                            dst.write_all(&buf[..n]).await.map_err(|e| {
+                                CoreError::Ssh(format!(
+                                    "SFTP 写入分片 {}/{} 中断: {e}",
+                                    idx + 1,
+                                    total_parts
+                                ))
+                            })?;
+                            remaining -= n as u64;
+                        }
+                        dst.shutdown().await.map_err(|e| {
+                            CoreError::Ssh(format!(
+                                "SFTP 刷盘分片 {}/{} 失败: {e}",
+                                idx + 1,
+                                total_parts
+                            ))
+                        })?;
+                        Ok(())
+                    }
+                    .await;
+
+                    drop(dst);
+                    if let Err(err) = write_res {
+                        let _ = sftp.remove_file(&part_tmp).await;
+                        return Err(err);
+                    }
+
+                    if !matches!(sftp.posix_rename(&part_tmp, &part_remote).await, Ok(true)) {
+                        let _ = sftp.remove_file(&part_remote).await;
+                        if let Err(e) = sftp.rename(&part_tmp, &part_remote).await {
+                            let _ = sftp.remove_file(&part_tmp).await;
+                            return Err(CoreError::Ssh(format!(
+                                "重命名分片 {}/{} 失败: {e}",
+                                idx + 1,
+                                total_parts
+                            )));
+                        }
+                    }
+
+                    Ok(false)
+                }
+                .await;
+
+                match step_res {
+                    Ok(reused) => {
+                        if reused {
+                            reused_parts += 1;
+                        } else {
+                            uploaded_parts += 1;
+                        }
+                        part_done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        close_active_transfer(&mut active_sftp, &mut active_conn).await;
+                        let retryable = is_retryable_transfer_error(&e);
+                        last_err = Some(e);
+                        if !retryable || attempt == CHUNKED_UPLOAD_MAX_RETRIES {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !part_done {
+                close_active_transfer(&mut active_sftp, &mut active_conn).await;
+                zeroize_secrets(&mut last_secrets);
+                let root = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "未知错误".to_string());
+                return Err(CoreError::Ssh(format!(
+                    "分片上传在第 {}/{total_parts} 片连续重试失败（已保留远端已完成分片 {stage_dir}，重新发起同一文件上传将自动断点续传）: {root}",
+                    idx + 1
+                )));
+            }
+        }
+
+        if let Some(sftp) = active_sftp.take() {
+            let _ = sftp.close().await;
+        }
+
+        // 3. Reassemble chunks, verify size & SHA-256 on the remote host, and atomically move into place.
+        let mut conn = match active_conn.take() {
+            Some(c) => c,
+            None => match self.connect(server, cancel).await {
+                Ok(c) => c,
+                Err(e) => {
+                    zeroize_secrets(&mut last_secrets);
+                    return Err(e);
+                }
+            },
+        };
+        let finalize_timeout = (300 + (total_size / (4 * 1024 * 1024)) as u32).clamp(300, 1800);
+        let assemble_cmd = build_remote_assemble_command(
+            &stage_dir,
+            &assembled_tmp,
+            remote_path,
+            overwrite,
+            total_parts,
+            total_size,
+            &expected_sha256,
+        );
+        let mut assemble_res = self
+            .exec_raw(&conn.handle, &assemble_cmd, false, None, finalize_timeout, cancel)
+            .await;
+        if let Err(ref e) = assemble_res {
+            if is_retryable_transfer_error(e) && !cancel.is_cancelled() {
+                disconnect_and_zeroize(conn).await;
+                match self.connect(server, cancel).await {
+                    Ok(fresh) => {
+                        conn = fresh;
+                        assemble_res = self
+                            .exec_raw(
+                                &conn.handle,
+                                &assemble_cmd,
+                                false,
+                                None,
+                                finalize_timeout,
+                                cancel,
+                            )
+                            .await;
+                    }
+                    Err(ce) => {
+                        zeroize_secrets(&mut last_secrets);
+                        return Err(CoreError::Ssh(format!(
+                            "远端合并分片重连失败（临时分片保留于 {stage_dir}，重新发起上传将自动续传并合并）: {ce}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let finalize_out = match assemble_res {
+            Ok(out) if out.exit_code == Some(0) => Ok(()),
+            Ok(out) => {
+                let detail = out.stderr.trim();
+                let stdout_detail = out.stdout.trim();
+                let combined = if !detail.is_empty() {
+                    detail
+                } else if !stdout_detail.is_empty() {
+                    stdout_detail
+                } else {
+                    "未知合并错误"
+                };
+                if combined.contains("SSC_CONFLICT_EXISTS") {
+                    Err(CoreError::Conflict(
+                        "远程文件已存在，必须明确开启 overwrite 允许覆盖".to_string(),
+                    ))
+                } else if combined.contains("SSC_SHA256_UNAVAILABLE") {
+                    Err(CoreError::Ssh(format!(
+                        "远端缺少可用的 SHA-256 校验工具（sha256sum/shasum/openssl）或校验结果为空，已中止覆盖目标文件（临时分片保留于 {stage_dir}）: {combined}"
+                    )))
+                } else if combined.contains("SSC_SHA256_MISMATCH") {
+                    // Clean up corrupted staging dir so a retry starts cleanly.
+                    let cleanup = format!("rm -rf -- {}", quote_posix(&stage_dir));
+                    let _ = self
+                        .exec_raw(&conn.handle, &cleanup, false, None, 30, cancel)
+                        .await;
+                    Err(CoreError::Ssh(format!(
+                        "分片合并后 SHA-256 校验不一致，已清理远端临时分片目录，请重试上传: {combined}"
+                    )))
+                } else {
+                    Err(CoreError::Ssh(format!(
+                        "远端合并分片失败（临时分片保留于 {stage_dir}）: {combined}"
+                    )))
+                }
+            }
+            Err(e) => Err(CoreError::Ssh(format!(
+                "远端合并分片执行失败（临时分片保留于 {stage_dir}）: {e}"
+            ))),
+        };
+
+        let _ = conn
+            .handle
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+        zeroize_secrets(&mut conn.secrets);
+        if let Err(e) = finalize_out {
+            zeroize_secrets(&mut last_secrets);
+            return Err(e);
+        }
+
+        Ok((
+            ChunkedUploadSummary {
+                total_parts,
+                reused_parts,
+                uploaded_parts,
+                retried_attempts,
+                expected_sha256,
+            },
+            last_latency_ms,
+            last_secrets,
+        ))
+    }
+
+    async fn sftp_upload(
+        &self,
+        handle: &client::Handle<SshClientHandler>,
+        local_path: &str,
+        remote_path: &str,
+        overwrite: bool,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        let sftp = self.open_sftp_session(handle).await?;
 
         let exists = sftp
             .try_exists(remote_path)
@@ -668,23 +1186,22 @@ impl SshService {
             ));
         }
 
-        let remote_norm = remote_path.replace('\\', "/");
-        let (parent, base) = match remote_norm.rfind('/') {
-            Some(0) => ("/", &remote_norm[1..]),
-            Some(idx) => (&remote_norm[..idx], &remote_norm[idx + 1..]),
-            None => (".", remote_norm.as_str()),
+        let (parent, base) = split_remote_path(remote_path);
+        let temp_remote = if parent == "/" {
+            format!("/.{base}.ssc-{}.tmp", Uuid::new_v4())
+        } else {
+            format!("{parent}/.{base}.ssc-{}.tmp", Uuid::new_v4())
         };
-        let temp_remote = format!("{parent}/.{base}.ssc-{}.tmp", Uuid::new_v4());
 
         let mut src = tokio::fs::File::open(local_path)
             .await
-            .map_err(|e| CoreError::Io(e))?;
+            .map_err(CoreError::Io)?;
         let mut dst = sftp
             .create(&temp_remote)
             .await
             .map_err(|e| CoreError::Ssh(format!("无法创建远程临时文件 ({temp_remote}): {e}")))?;
 
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; SFTP_IO_BUFFER_BYTES];
         let copy_res: CoreResult<()> = async {
             loop {
                 if cancel.is_cancelled() {
@@ -712,7 +1229,7 @@ impl SshService {
             return Err(err);
         }
 
-        if sftp.posix_rename(&temp_remote, remote_path).await.is_err() {
+        if !matches!(sftp.posix_rename(&temp_remote, remote_path).await, Ok(true)) {
             if overwrite && exists {
                 let _ = sftp.remove_file(remote_path).await;
             }
@@ -747,18 +1264,7 @@ impl SshService {
             }
         }
 
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| CoreError::Ssh(format!("打开 SFTP 通道失败: {e}")))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| CoreError::Ssh(format!("启动 SFTP 子系统失败: {e}")))?;
-
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| CoreError::Ssh(format!("SFTP 握手失败: {e}")))?;
+        let sftp = self.open_sftp_session(handle).await?;
 
         let mut src = sftp
             .open(remote_path)
@@ -772,7 +1278,7 @@ impl SshService {
         let temp_local = dst_path.with_file_name(format!(".{file_name}.ssc-{}.tmp", Uuid::new_v4()));
 
         let mut dst = tokio::fs::File::create(&temp_local).await?;
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; SFTP_IO_BUFFER_BYTES];
 
         let dl_res: CoreResult<()> = async {
             loop {
@@ -814,6 +1320,199 @@ struct RawExecOutput {
     exit_code: Option<i32>,
     stdout: String,
     stderr: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkSpec {
+    offset: u64,
+    len: u64,
+}
+
+struct ChunkedUploadSummary {
+    total_parts: usize,
+    reused_parts: usize,
+    uploaded_parts: usize,
+    retried_attempts: usize,
+    expected_sha256: String,
+}
+
+fn build_sftp_config() -> SftpConfig {
+    let mut cfg = SftpConfig::default();
+    cfg.request_timeout_secs = SFTP_REQUEST_TIMEOUT_SECS;
+    cfg.max_concurrent_writes = SFTP_MAX_CONCURRENT_WRITES;
+    cfg.max_concurrent_reads = SFTP_MAX_CONCURRENT_READS;
+    cfg.max_write_packet_len = SFTP_WRITE_PACKET_LEN;
+    cfg
+}
+
+fn should_use_chunked_upload(total_size: u64) -> bool {
+    total_size > CHUNKED_UPLOAD_THRESHOLD_BYTES
+}
+
+fn plan_chunks(total_size: u64, chunk_size: u64) -> Vec<ChunkSpec> {
+    if total_size == 0 || chunk_size == 0 {
+        return Vec::new();
+    }
+    let count = total_size.div_ceil(chunk_size) as usize;
+    let mut parts = Vec::with_capacity(count);
+    let mut offset = 0u64;
+    while offset < total_size {
+        let len = (total_size - offset).min(chunk_size);
+        parts.push(ChunkSpec { offset, len });
+        offset += len;
+    }
+    parts
+}
+
+fn split_remote_path(remote_path: &str) -> (String, String) {
+    let remote_norm = remote_path.replace('\\', "/");
+    match remote_norm.rfind('/') {
+        Some(0) => ("/".to_string(), remote_norm[1..].to_string()),
+        Some(idx) => (remote_norm[..idx].to_string(), remote_norm[idx + 1..].to_string()),
+        None => (".".to_string(), remote_norm),
+    }
+}
+
+fn build_chunk_stage_dir(parent: &str, base: &str, expected_sha256: &str) -> String {
+    let digest_tag = &expected_sha256[..expected_sha256.len().min(16)];
+    let safe_base: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let suffix_hash = hex_encode(&Sha256::digest(base.as_bytes()))[..8].to_string();
+    let dir_name = format!(".{safe_base}.{suffix_hash}.ssc-parts-{digest_tag}");
+    if parent == "/" {
+        format!("/{dir_name}")
+    } else {
+        format!("{parent}/{dir_name}")
+    }
+}
+
+fn build_remote_assemble_command(
+    stage_dir: &str,
+    assembled_tmp: &str,
+    remote_path: &str,
+    overwrite: bool,
+    total_parts: usize,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> String {
+    let q_stage = quote_posix(stage_dir);
+    let q_tmp = quote_posix(assembled_tmp);
+    let q_dst = quote_posix(remote_path);
+    let q_sha = quote_posix(expected_sha256);
+    let overwrite_guard = if overwrite {
+        String::new()
+    } else {
+        format!("if [ -e {q_dst} ]; then echo SSC_CONFLICT_EXISTS >&2; exit 3; fi; ")
+    };
+    let last_idx = total_parts.saturating_sub(1);
+    let q_trap_cmd = quote_posix(&format!("rm -f -- {q_tmp}"));
+    format!(
+        "set -eu; \
+         {overwrite_guard}\
+         rm -f -- {q_tmp}; \
+         trap {q_trap_cmd} EXIT; \
+         i=0; \
+         while [ \"$i\" -le {last_idx} ]; do \
+           p=$(printf '%s/part-%05d' {q_stage} \"$i\"); \
+           if [ ! -f \"$p\" ]; then echo \"SSC_MISSING_PART:$p\" >&2; exit 4; fi; \
+           cat -- \"$p\" >> {q_tmp}; \
+           i=$((i + 1)); \
+         done; \
+         actual_size=$(wc -c < {q_tmp} | tr -d '[:space:]'); \
+         if [ \"$actual_size\" != \"{expected_size}\" ]; then \
+           echo \"SSC_SIZE_MISMATCH:expected={expected_size}:actual=$actual_size\" >&2; exit 5; \
+         fi; \
+         if command -v sha256sum >/dev/null 2>&1; then \
+           sha_raw=$(sha256sum < {q_tmp}); \
+           actual_sha=$(printf '%s\\n' \"$sha_raw\" | awk '{{print $1}}'); \
+         elif command -v shasum >/dev/null 2>&1; then \
+           sha_raw=$(shasum -a 256 < {q_tmp}); \
+           actual_sha=$(printf '%s\\n' \"$sha_raw\" | awk '{{print $1}}'); \
+         elif command -v openssl >/dev/null 2>&1; then \
+           sha_raw=$(openssl dgst -sha256 < {q_tmp}); \
+           actual_sha=$(printf '%s\\n' \"$sha_raw\" | awk '{{print $NF}}'); \
+         else \
+           echo \"SSC_SHA256_UNAVAILABLE:no_tool\" >&2; exit 7; \
+         fi; \
+         if [ -z \"$actual_sha\" ]; then \
+           echo \"SSC_SHA256_UNAVAILABLE:empty_digest\" >&2; exit 7; \
+         fi; \
+         if [ \"$actual_sha\" != {q_sha} ]; then \
+           echo \"SSC_SHA256_MISMATCH:expected={expected_sha256}:actual=$actual_sha\" >&2; exit 6; \
+         fi; \
+         if [ -L {q_dst} ] || [ -e {q_dst} ]; then \
+           if [ \"{overwrite_flag}\" = \"0\" ]; then echo SSC_CONFLICT_EXISTS >&2; exit 3; fi; \
+         fi; \
+         mv -f -- {q_tmp} {q_dst}; \
+         trap - EXIT; \
+         rm -rf -- {q_stage}",
+        overwrite_flag = if overwrite { "1" } else { "0" }
+    )
+}
+
+fn is_retryable_transfer_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Cancelled
+        | CoreError::Conflict(_)
+        | CoreError::InvalidInput(_)
+        | CoreError::HostKeyRequired { .. }
+        | CoreError::HostKeyChanged { .. } => false,
+        CoreError::Timeout => true,
+        CoreError::Ssh(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !(lower.contains("permission denied")
+                || lower.contains("no such file")
+                || lower.contains("身份认证被服务器拒绝"))
+        }
+        CoreError::Io(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ),
+        _ => false,
+    }
+}
+
+async fn sleep_with_cancel(dur: Duration, cancel: &CancellationToken) -> CoreResult<()> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(CoreError::Cancelled),
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
+}
+
+async fn disconnect_and_zeroize(mut conn: ConnectedSession) {
+    let _ = conn
+        .handle
+        .disconnect(Disconnect::ByApplication, "", "en")
+        .await;
+    zeroize_secrets(&mut conn.secrets);
+}
+
+fn zeroize_secrets(secrets: &mut Vec<String>) {
+    for s in secrets.iter_mut() {
+        zeroize::Zeroize::zeroize(s);
+    }
+    secrets.clear();
+}
+
+async fn close_active_transfer(
+    sftp: &mut Option<SftpSession>,
+    conn: &mut Option<ConnectedSession>,
+) {
+    if let Some(session) = sftp.take() {
+        let _ = session.close().await;
+    }
+    if let Some(c) = conn.take() {
+        disconnect_and_zeroize(c).await;
+    }
 }
 
 async fn authenticate_via_system_agent(
@@ -1100,9 +1799,10 @@ fn build_client_config() -> client::Config {
 
     let mut cfg = client::Config::default();
     cfg.preferred = preferred;
-    cfg.inactivity_timeout = Some(Duration::from_secs(60));
+    cfg.inactivity_timeout = Some(Duration::from_secs(180));
     cfg.keepalive_interval = Some(Duration::from_secs(15));
-    cfg.keepalive_max = 3;
+    cfg.keepalive_max = 6;
+    cfg.window_size = 4 * 1024 * 1024;
     cfg.nodelay = true;
     cfg
 }
@@ -1157,5 +1857,112 @@ mod tests {
             .position(|&c| c == "aes256-cbc")
             .expect("aes256-cbc present");
         assert!(ctr_idx < cbc_idx);
+        assert_eq!(cfg.inactivity_timeout, Some(Duration::from_secs(180)));
+        assert_eq!(cfg.keepalive_max, 6);
+        assert_eq!(cfg.window_size, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sftp_config_raises_request_timeout_and_pipelining() {
+        let cfg = build_sftp_config();
+        assert_eq!(cfg.request_timeout_secs, 120);
+        assert_eq!(cfg.max_concurrent_writes, 32);
+        assert_eq!(cfg.max_concurrent_reads, 32);
+    }
+
+    #[test]
+    fn chunked_upload_threshold_and_plan_cover_exact_boundaries() {
+        assert!(!should_use_chunked_upload(0));
+        assert!(!should_use_chunked_upload(CHUNKED_UPLOAD_THRESHOLD_BYTES));
+        assert!(should_use_chunked_upload(CHUNKED_UPLOAD_THRESHOLD_BYTES + 1));
+
+        assert!(plan_chunks(0, 16).is_empty());
+        assert_eq!(
+            plan_chunks(32, 16),
+            vec![
+                ChunkSpec { offset: 0, len: 16 },
+                ChunkSpec { offset: 16, len: 16 },
+            ]
+        );
+        let size_130m = 130 * 1024 * 1024;
+        let parts = plan_chunks(size_130m, CHUNKED_UPLOAD_PART_BYTES);
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts.iter().map(|p| p.len).sum::<u64>(), size_130m);
+        assert_eq!(parts[0], ChunkSpec { offset: 0, len: 16 * 1024 * 1024 });
+        assert_eq!(parts[8], ChunkSpec { offset: 128 * 1024 * 1024, len: 2 * 1024 * 1024 });
+    }
+
+    #[test]
+    fn chunk_stage_dir_is_deterministic_and_handles_special_names() {
+        let (p1, b1) = split_remote_path("/data/my app/pkg (1).tar.gz");
+        assert_eq!(p1, "/data/my app");
+        assert_eq!(b1, "pkg (1).tar.gz");
+        let sha = "abcdef0123456789fedcba9876543210";
+        let d1 = build_chunk_stage_dir(&p1, &b1, sha);
+        let d2 = build_chunk_stage_dir(&p1, &b1, sha);
+        assert_eq!(d1, d2);
+        assert!(d1.starts_with("/data/my app/."));
+        assert!(d1.ends_with(".ssc-parts-abcdef0123456789"));
+
+        let (pr, br) = split_remote_path("/rootfile.bin");
+        assert_eq!(pr, "/");
+        assert_eq!(br, "rootfile.bin");
+        assert!(build_chunk_stage_dir(&pr, &br, sha).starts_with("/.rootfile.bin."));
+        assert!(!build_chunk_stage_dir(&pr, &br, sha).starts_with("//"));
+    }
+
+    #[test]
+    fn remote_assemble_command_guards_overwrite_size_and_sha256() {
+        let cmd_no_ow = build_remote_assemble_command(
+            "/tmp/.a'b.ssc-parts-1234",
+            "/tmp/.a'b.ssc-tmp",
+            "/tmp/a'b.bin",
+            false,
+            3,
+            999,
+            "deadbeef",
+        );
+        assert!(cmd_no_ow.contains("SSC_CONFLICT_EXISTS"));
+        assert!(cmd_no_ow.contains("SSC_MISSING_PART"));
+        assert!(cmd_no_ow.contains("SSC_SIZE_MISMATCH"));
+        assert!(cmd_no_ow.contains("SSC_SHA256_MISMATCH"));
+        assert!(cmd_no_ow.contains("SSC_SHA256_UNAVAILABLE:no_tool"));
+        assert!(cmd_no_ow.contains("SSC_SHA256_UNAVAILABLE:empty_digest"));
+        assert!(!cmd_no_ow.contains("if [ -n \"$actual_sha\" ]"));
+        assert!(cmd_no_ow.contains("while [ \"$i\" -le 2 ]"));
+        assert!(cmd_no_ow.contains("sha256sum"));
+        assert!(cmd_no_ow.contains("shasum -a 256"));
+        assert!(cmd_no_ow.contains("openssl dgst -sha256"));
+        assert!(cmd_no_ow.contains("rm -rf --"));
+
+        let cmd_ow = build_remote_assemble_command(
+            "/tmp/.stage",
+            "/tmp/.tmp",
+            "/tmp/out.bin",
+            true,
+            2,
+            100,
+            "deadbeef",
+        );
+        assert!(!cmd_ow.starts_with("set -eu; if [ -e"));
+        assert!(cmd_ow.contains("[ \"1\" = \"0\" ]"));
+    }
+
+    #[test]
+    fn retryable_transfer_error_classifies_auth_and_conflict_as_fatal() {
+        assert!(is_retryable_transfer_error(&CoreError::Timeout));
+        assert!(is_retryable_transfer_error(&CoreError::Ssh(
+            "SFTP 写入分片 3/9 中断: Timeout".to_string()
+        )));
+        assert!(!is_retryable_transfer_error(&CoreError::Cancelled));
+        assert!(!is_retryable_transfer_error(&CoreError::Conflict(
+            "exists".to_string()
+        )));
+        assert!(!is_retryable_transfer_error(&CoreError::Ssh(
+            "Permission denied".to_string()
+        )));
+        assert!(!is_retryable_transfer_error(&CoreError::Ssh(
+            "SSH 身份认证被服务器拒绝，请检查用户名或密钥/密码".to_string()
+        )));
     }
 }

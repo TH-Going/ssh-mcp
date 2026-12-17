@@ -96,7 +96,18 @@ impl CoreEventSink for TauriEventBridge {
         server_id: Option<&str>,
         job_id: Option<&str>,
     ) {
-        win_toast::show_alert_toast(title, body);
+        let alert_key = match (job_id, server_id) {
+            (Some(jid), _) => Some(format!("job:{jid}")),
+            (None, Some(sid)) => Some(format!("server:{sid}:offline")),
+            (None, None) => None,
+        };
+        tracing::info!(
+            target: "ssh_mcp::alerts",
+            alert_key = ?alert_key,
+            title = %title,
+            "Emitting failure alert"
+        );
+        win_toast::show_alert_toast_with_id(alert_key.as_deref(), title, body);
         let _ = self.app.emit(
             "console:failure-alert",
             json!({

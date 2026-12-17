@@ -70,6 +70,7 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<()> {
             operation_json TEXT NOT NULL,
             execution_json TEXT NOT NULL,
             status TEXT NOT NULL,
+            failure_alerted INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             started_at TEXT,
             finished_at TEXT,
@@ -167,6 +168,27 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<()> {
     if !has_auto_update_col {
         conn.execute(
             "ALTER TABLE settings ADD COLUMN auto_update_enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+
+    // Idempotent schema upgrade: persist whether a failure alert has already been fired for a job
+    // so the same failed job can never emit duplicate alerts across races, multi-target finishes,
+    // or restarts.
+    let has_failure_alerted_col: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "failure_alerted")
+    };
+    if !has_failure_alerted_col {
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN failure_alerted INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE jobs SET failure_alerted = 1 WHERE status IN ('failed', 'partial_failure')",
             [],
         )?;
     }

@@ -336,7 +336,7 @@ export const SettingsModal: React.FC<Props> = ({
                 <div className="sdesc">
                   服务器与任务状态的更新频率
                   {settings.refreshIntervalSeconds === 0
-                    ? " · 当前已关闭"
+                    ? " · 当前已彻底关闭（不发起任何后台探测）"
                     : lastRefresh
                       ? ` · 最近刷新 ${lastRefresh}`
                       : ""}

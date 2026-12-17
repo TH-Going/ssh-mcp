@@ -124,6 +124,8 @@ pub enum ToolOperation {
         timeout_seconds: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_digest: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     FileDownload {

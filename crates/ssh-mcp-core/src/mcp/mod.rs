@@ -700,6 +700,7 @@ async fn invoke_mcp_tool(
                         overwrite,
                         timeout_seconds,
                         reason: reason.clone(),
+                        content_digest: None,
                     },
                     requester: Some(requester.to_string()),
                     reason,
@@ -1130,7 +1131,7 @@ pub fn mcp_tools_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "file_upload",
-            "description": "从本机路径通过 SFTP 原子上传文件到远程服务器（创建任务时锁定本机文件快照哈希）。",
+            "description": "从本机路径通过 SFTP 原子上传文件到远程服务器（创建任务时锁定本机文件快照哈希；超过 64 MiB 自动启用透明 16 MiB 分片断点续传、单片自动重连重试、远端合并与 SHA-256 校验，无需调用方手动拆分；若 job_wait 超时仅需对同一 jobId 继续调用 job_wait）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -27,7 +27,7 @@ use crate::models::{
     JobWaitRequest, JobWaitResult, TargetStatus, ToolOperation, WaitUntilMode, WakeReason,
 };
 use crate::policy::{evaluate_approval_policy, ApprovalPolicyContext};
-use crate::security::sha256_file_prefixed;
+use crate::security::copy_file_with_sha256_prefixed;
 use crate::ssh::{ExecutionResult, SshService};
 
 pub struct JobService {
@@ -41,6 +41,7 @@ pub struct JobService {
     in_flight: AtomicUsize,
     scheduler_notify: Notify,
     job_waiters: Mutex<HashMap<String, Arc<Notify>>>,
+    alerted_job_ids: Mutex<HashSet<String>>,
     shutdown: CancellationToken,
 }
 
@@ -66,6 +67,7 @@ impl JobService {
             in_flight: AtomicUsize::new(0),
             scheduler_notify: Notify::new(),
             job_waiters: Mutex::new(HashMap::new()),
+            alerted_job_ids: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
         });
 
@@ -165,23 +167,28 @@ impl JobService {
             overwrite,
             timeout_seconds,
             reason,
+            ..
         } = &input.operation
         {
             let snap = self.staging_dir.join(format!("{}.upload", Uuid::new_v4()));
-            tokio::fs::copy(local_path, &snap).await.map_err(|e| {
+            let src_path = PathBuf::from(local_path);
+            let snap_clone = snap.clone();
+            let (digest, _copied_bytes) = tokio::task::spawn_blocking(move || {
+                copy_file_with_sha256_prefixed(&src_path, &snap_clone)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("读取或计算文件摘要失败: {e}")))?
+            .map_err(|e| {
                 CoreError::InvalidInput(format!("无法读取待上传本机文件 ({local_path}): {e}"))
             })?;
-            let snap_clone = snap.clone();
-            let digest = tokio::task::spawn_blocking(move || sha256_file_prefixed(&snap_clone))
-                .await
-                .map_err(|e| CoreError::Internal(format!("计算文件摘要失败: {e}")))??;
-            content_digest = Some(digest);
+            content_digest = Some(digest.clone());
             exec_op = ToolOperation::FileUpload {
                 local_path: snap.to_string_lossy().to_string(),
                 remote_path: remote_path.clone(),
                 overwrite: *overwrite,
                 timeout_seconds: *timeout_seconds,
                 reason: reason.clone(),
+                content_digest: Some(digest),
             };
             snapshot_path = Some(snap);
         }
@@ -275,19 +282,26 @@ impl JobService {
         self.notify_job(&job_id);
         if req.decision == ApprovalDecision::Approve {
             self.wake();
+        } else {
+            self.cleanup_upload_snapshot_if_finished_sync(&job_id);
         }
         Ok(approval)
     }
 
     pub fn cancel(&self, job_id: &str) -> CoreResult<Job> {
         let job = self.db.cancel_job(job_id)?;
+        let mut had_active = false;
         {
             let map = self.active_targets.lock();
             for target in &job.targets {
                 if let Some(tok) = map.get(&target.id) {
                     tok.cancel();
+                    had_active = true;
                 }
             }
+        }
+        if !had_active && !job.status.is_active() {
+            self.cleanup_upload_snapshot_if_finished_sync(job_id);
         }
         self.events.on_state_changed();
         self.notify_job(job_id);
@@ -544,6 +558,8 @@ impl JobService {
                     TargetFinishExtra::default(),
                 );
                 self.finish_unavailable_cleanup(&item.operation, "failed");
+                self.cleanup_upload_snapshot_for_op(&item.job_id, &item.operation)
+                    .await;
                 self.notify_job(&item.job_id);
                 self.events.on_state_changed();
                 return;
@@ -560,6 +576,8 @@ impl JobService {
                 TargetFinishExtra::default(),
             );
             self.finish_unavailable_cleanup(&item.operation, "stale");
+            self.cleanup_upload_snapshot_for_op(&item.job_id, &item.operation)
+                .await;
             self.notify_job(&item.job_id);
             self.events.on_state_changed();
             return;
@@ -569,7 +587,11 @@ impl JobService {
         let output_path_str = output_path.to_string_lossy().to_string();
         match self.db.mark_target_running(&item.target_id, &output_path_str) {
             Ok(true) => {}
-            _ => return,
+            _ => {
+                self.cleanup_upload_snapshot_for_op(&item.job_id, &item.operation)
+                    .await;
+                return;
+            }
         }
         self.notify_job(&item.job_id);
         self.events.on_state_changed();
@@ -727,11 +749,8 @@ impl JobService {
             }
         }
 
-        if let ToolOperation::FileUpload { local_path, .. } = &item.operation {
-            if local_path.ends_with(".upload") {
-                let _ = tokio::fs::remove_file(local_path).await;
-            }
-        }
+        self.cleanup_upload_snapshot_for_op(&item.job_id, &item.operation)
+            .await;
 
         self.notify_job(&item.job_id);
         self.events.on_state_changed();
@@ -924,6 +943,16 @@ impl JobService {
         if !alerts_on {
             return;
         }
+        {
+            let mut alerted = self.alerted_job_ids.lock();
+            if !alerted.insert(job_id.to_string()) {
+                return;
+            }
+            if alerted.len() > 2048 {
+                alerted.clear();
+                alerted.insert(job_id.to_string());
+            }
+        }
         if let Ok(Some(job)) = self.db.get_job(job_id) {
             let title = if status == JobStatus::PartialFailure {
                 format!("任务部分失败 · {}", job.tool_label)
@@ -936,10 +965,31 @@ impl JobService {
         }
     }
 
+    fn cleanup_upload_snapshot_if_finished_sync(&self, job_id: &str) {
+        if let Ok(Some(snap_path)) = self.db.get_finished_upload_snapshot_path(job_id) {
+            let _ = std::fs::remove_file(snap_path);
+        }
+    }
+
+    async fn cleanup_upload_snapshot_for_op(&self, job_id: &str, op: &ToolOperation) {
+        if !matches!(
+            op,
+            ToolOperation::FileUpload { local_path, .. } if local_path.ends_with(".upload")
+        ) {
+            return;
+        }
+        if let Ok(Some(snap_path)) = self.db.get_finished_upload_snapshot_path(job_id) {
+            let _ = tokio::fs::remove_file(snap_path).await;
+        }
+    }
+
     async fn maintain_once(&self) {
         if let Ok((expired_job_ids, expired_outputs)) = self.db.run_maintenance() {
             let had_expired = !expired_job_ids.is_empty();
             for jid in expired_job_ids {
+                if let Ok(Some(snap_path)) = self.db.get_finished_upload_snapshot_path(&jid) {
+                    let _ = tokio::fs::remove_file(snap_path).await;
+                }
                 self.notify_job(&jid);
             }
             for entry in expired_outputs {

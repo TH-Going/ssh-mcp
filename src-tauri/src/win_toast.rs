@@ -454,6 +454,15 @@ mod imp {
     }
 
     pub fn show_alert_toast(title: &str, body: &str) {
+        show_alert_toast_with_id(None, title, body);
+    }
+
+    pub fn show_alert_toast_with_id(alert_id: Option<&str>, title: &str, body: &str) {
+        if let Some(id) = alert_id.filter(|s| !s.is_empty()) {
+            if !super::alert_dedup::record_if_new(id) {
+                return;
+            }
+        }
         if let Err(err) = try_show_alert_toast(title, body) {
             tracing::warn!("Failed to display alert toast: {err}");
         }
@@ -612,8 +621,13 @@ mod macos_imp {
             subtitle: *const c_char,
             body: *const c_char,
         ) -> bool;
-        fn ssh_mcp_macos_toast_show_alert(title: *const c_char, body: *const c_char) -> bool;
+        fn ssh_mcp_macos_toast_show_alert(
+            alert_id: *const c_char,
+            title: *const c_char,
+            body: *const c_char,
+        ) -> bool;
         fn ssh_mcp_macos_toast_remove_approval(approval_id: *const c_char);
+        fn ssh_mcp_macos_toast_remove_alert(alert_id: *const c_char);
     }
 
     fn active_ids() -> &'static Mutex<HashSet<String>> {
@@ -718,11 +732,34 @@ mod macos_imp {
     }
 
     pub fn show_alert_toast(title: &str, body: &str) {
+        show_alert_toast_with_id(None, title, body);
+    }
+
+    pub fn show_alert_toast_with_id(alert_id: Option<&str>, title: &str, body: &str) {
+        if let Some(id) = alert_id.filter(|s| !s.is_empty()) {
+            if !super::alert_dedup::record_if_new(id) {
+                return;
+            }
+        }
+        let c_id = to_cstring(alert_id.unwrap_or(""));
         let c_title = to_cstring(title);
         let c_body = to_cstring(body);
-        let shown = unsafe { ssh_mcp_macos_toast_show_alert(c_title.as_ptr(), c_body.as_ptr()) };
+        let shown = unsafe {
+            ssh_mcp_macos_toast_show_alert(c_id.as_ptr(), c_title.as_ptr(), c_body.as_ptr())
+        };
         if !shown {
             send_fallback_notification(title, body);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_alert_toast(alert_id: &str) {
+        if alert_id.is_empty() {
+            return;
+        }
+        let c_id = to_cstring(alert_id);
+        unsafe {
+            ssh_mcp_macos_toast_remove_alert(c_id.as_ptr());
         }
     }
 
@@ -791,6 +828,15 @@ mod stub {
     }
 
     pub fn show_alert_toast(title: &str, body: &str) {
+        show_alert_toast_with_id(None, title, body);
+    }
+
+    pub fn show_alert_toast_with_id(alert_id: Option<&str>, title: &str, body: &str) {
+        if let Some(id) = alert_id.filter(|s| !s.is_empty()) {
+            if !super::alert_dedup::record_if_new(id) {
+                return;
+            }
+        }
         if let Some(app) = APP_HANDLE.get() {
             let _ = app
                 .notification()
@@ -807,3 +853,92 @@ mod stub {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::*;
+
+pub(crate) mod alert_dedup {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    const MAX_JOB_IDS: usize = 2048;
+    const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(60);
+
+    #[derive(Default)]
+    struct DedupState {
+        fired_keys: HashSet<String>,
+        transient_keys: HashMap<String, Instant>,
+    }
+
+    static STATE: OnceLock<Mutex<DedupState>> = OnceLock::new();
+
+    fn state() -> &'static Mutex<DedupState> {
+        STATE.get_or_init(|| Mutex::new(DedupState::default()))
+    }
+
+    /// Returns `true` if `alert_id` should be shown right now.
+    ///
+    /// - `job:<id>` alerts are shown at most once per process lifetime.
+    /// - Other keyed alerts (e.g. `server:<id>:offline`) apply a short cooldown so flapping
+    ///   cannot spam the user continuously.
+    fn should_emit(alert_id: &str, now: Instant, guard: &mut DedupState) -> bool {
+        if alert_id.starts_with("job:") {
+            if !guard.fired_keys.insert(alert_id.to_string()) {
+                return false;
+            }
+            if guard.fired_keys.len() > MAX_JOB_IDS {
+                guard.fired_keys.clear();
+                guard.fired_keys.insert(alert_id.to_string());
+            }
+            return true;
+        }
+        if let Some(&prev) = guard.transient_keys.get(alert_id) {
+            if now.duration_since(prev) < TRANSIENT_COOLDOWN {
+                return false;
+            }
+        }
+        guard.transient_keys.insert(alert_id.to_string(), now);
+        if guard.transient_keys.len() > MAX_JOB_IDS {
+            guard
+                .transient_keys
+                .retain(|_, ts| now.duration_since(*ts) < TRANSIENT_COOLDOWN);
+        }
+        true
+    }
+
+    pub fn record_if_new(alert_id: &str) -> bool {
+        let mut guard = state().lock();
+        should_emit(alert_id, Instant::now(), &mut guard)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn job_alert_emits_only_once() {
+            let mut st = DedupState::default();
+            let t0 = Instant::now();
+            assert!(should_emit("job:abc", t0, &mut st));
+            assert!(!should_emit("job:abc", t0 + Duration::from_secs(120), &mut st));
+            assert!(should_emit("job:def", t0 + Duration::from_secs(1), &mut st));
+        }
+
+        #[test]
+        fn transient_server_alert_respects_cooldown() {
+            let mut st = DedupState::default();
+            let t0 = Instant::now();
+            assert!(should_emit("server:s1:offline", t0, &mut st));
+            assert!(!should_emit(
+                "server:s1:offline",
+                t0 + Duration::from_secs(30),
+                &mut st
+            ));
+            assert!(should_emit(
+                "server:s1:offline",
+                t0 + Duration::from_secs(61),
+                &mut st
+            ));
+        }
+    }
+}
